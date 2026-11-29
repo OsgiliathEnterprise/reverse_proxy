@@ -21,10 +21,32 @@
     upstream: "{{ virtual_host.upstream }}"
   become: true
 
+- name: Virtual-host | resolve group machine
+  ansible.builtin.set_fact:
+    group_machine_name: "{{ (groups[virtual_host.redirect_on_group_machine_ip] | default([virtual_host.redirect_on_group_machine_ip])) | first }}"
+  when: virtual_host.redirect_on_group_machine_ip is defined
+
+- name: Virtual-host | gather facts of group machine
+  ansible.builtin.setup:
+  # default() guard on purpose: inside an include_tasks+loop (observed on
+  # ansible-core 2.22), delegate_to is templated before `when` is evaluated, so the
+  # bare variable would fatal with "group_machine_name is undefined" for every vhost
+  # without a redirect target. When the task actually runs, group_machine_name is
+  # always set by the resolve task above, so the default never takes effect.
+  delegate_to: "{{ group_machine_name | default(inventory_hostname) }}"
+  delegate_facts: true
+  # Single-expression when on purpose (not a list): in this include+loop context,
+  # list-form conditions are all templated even when an earlier one is false, so the
+  # hostvars lookup below would fatal for vhosts without a redirect target. Jinja
+  # `and` short-circuits instead.
+  when: >-
+    virtual_host.redirect_on_group_machine_ip is defined and
+    hostvars[group_machine_name]['ansible_facts']['default_ipv4'] is not defined
+
 - name: Virtual-host | register potential host IP
-  ansible.builtin.debug:
-    msg: "{{ hostvars[virtual_host.redirect_on_group_machine_ip[0]][virtual_host.nic_name | default('')]['ipv4']['address'] | default(ansible_facts['default_ipv4']['address']) }}"
-  register: group_machines_fact
+  ansible.builtin.set_fact:
+    group_machines_fact:
+      msg: "{{ (hostvars[group_machine_name]['ansible_facts'][virtual_host.nic_name]['ipv4']['address'] if virtual_host.nic_name is defined else hostvars[group_machine_name]['ansible_facts']['default_ipv4']['address']) }}"
   when:
    - virtual_host.redirect_on_group_machine_ip is defined
 
@@ -45,6 +67,16 @@
     msg: "{{ 65534 | random(1025) }}"
   register: proxy_container_port
 
+- name: Virtual-host | compute upstream host and port
+  ansible.builtin.set_fact:
+    vhost_upstream_host: "{{ virtual_host.upstream.split(':') | first if virtual_host.upstream is defined else group_machines_fact.msg }}"
+    vhost_upstream_port: >-
+      {{ virtual_host.upstream_port
+         if virtual_host.upstream_port is defined
+         else (virtual_host.upstream.split(':')[1]
+               if virtual_host.upstream is defined and (virtual_host.upstream.split(':') | length > 1)
+               else ('443' if virtual_host.proto | default('http') == 'https' else '80')) }}
+
 - name: Virtual-host | create socat container if external
   community.docker.docker_container:
     name: "{{ virtual_host.name }}"
@@ -52,7 +84,7 @@
     restart_policy: "always"
     published_ports:
       - '{{ proxy_container_port.msg }}:{{ proxy_container_port.msg }}'
-    command: "-d -d tcp-listen:{{ proxy_container_port.msg }},fork,reuseaddr tcp-connect:{{ (virtual_host.upstream.split(':').0) if virtual_host.upstream is defined and (virtual_host.upstream.split(':') | length > 0) else virtual_host.upstream if virtual_host.upstream is defined else group_machines_fact.msg }}':'{{ (virtual_host.upstream.split(':').1) if virtual_host.upstream is defined and (virtual_host.upstream.split(':') | length > 1) else '443' if virtual_host.proto is defined and virtual_host.proto == 'https' else '80' }}"
+    command: "-d -d tcp-listen:{{ proxy_container_port.msg }},fork,reuseaddr tcp-connect:{{ vhost_upstream_host }}:{{ vhost_upstream_port }}"
     volumes: "{{ virtual_host.socat_mounts | default(omit) }}"
     env:
       VIRTUAL_HOST: "{{ virtual_host.name }}"
