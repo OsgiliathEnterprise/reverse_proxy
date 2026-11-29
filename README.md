@@ -35,6 +35,19 @@ firewalld_zones:
         gen_certs: yes # lets encrypt will take care of certificates
 ```
 
+Proxying a service hosted on another inventory machine (e.g. a FreeIPA-protected Cockpit):
+
+```
+virtual_hosts:
+  - name: cockpit.osgiliath.test
+    redirect_on_group_machine_ip: cockpit # inventory group (or host) of the backend
+    nic_name: ens5 # optional, backend NIC whose IPv4 is used (default: default_ipv4)
+    upstream_port: 9090 # optional backend port (default 80, or 443 if proto is https)
+    proto: https
+```
+
+Tested end-to-end in the [fedora_cockpit molecule scenarios](../tcharl.fedora_cockpit/molecule/default).
+
 Requirements
 ------------
 

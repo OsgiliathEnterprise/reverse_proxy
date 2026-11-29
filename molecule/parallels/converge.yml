@@ -2,7 +2,7 @@
 - name: Converge
   hosts: all
   vars:
-    preferred_nic: "eth1"
+    preferred_nic: "enp0s5"
     standalone_role: False
     virtual_hosts:
       - name: groupip.osgiliath.test
