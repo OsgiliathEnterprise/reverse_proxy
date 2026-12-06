@@ -22,3 +22,9 @@ keepalive_timeout	5;
 {{ item }};
     {% endfor %}
 {% endif %}
+{% if virtual_host.verify_upstream_tls | default(false) | bool %}
+proxy_ssl_verify on;
+proxy_ssl_trusted_certificate /etc/nginx/certs/{{ virtual_host.proxy_ssl_trusted_certificate | basename }};
+proxy_ssl_server_name on;
+proxy_ssl_name {{ virtual_host.upstream_hostname | default(upstream.split(':')[0] if upstream is defined else '') }};
+{% endif %}

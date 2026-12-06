@@ -1,5 +1,73 @@
 ---
 
+# Upstream TLS verification (opt-in per vhost via verify_upstream_tls): the contract is
+# validated first, so a broken declaration fails before any file is written. The trust
+# bundle is staged into the nginx-proxy certs mount (mounted at /etc/nginx/certs in the
+# container) before the proxy starts; the proxy_ssl_* directives are rendered by
+# vhost_location.j2 for opting-in vhosts only.
+
+- name: Virtual-host | validate upstream TLS verification contract (proto must be https)
+  ansible.builtin.assert:
+    that: virtual_host.proto | default('http') == 'https'
+    fail_msg: >-
+      vhost {{ virtual_host.name }} enables verify_upstream_tls but its proto is
+      "{{ virtual_host.proto | default('http') }}"; upstream TLS verification requires proto https.
+  when: virtual_host.verify_upstream_tls | default(false) | bool
+
+- name: Virtual-host | validate upstream TLS verification contract (trust bundle declared)
+  ansible.builtin.assert:
+    that: >-
+      virtual_host.proxy_ssl_trusted_certificate is defined and
+      virtual_host.proxy_ssl_trusted_certificate | length > 0
+    fail_msg: >-
+      vhost {{ virtual_host.name }} enables verify_upstream_tls but declares no
+      proxy_ssl_trusted_certificate (absolute path of the CA bundle on the proxy host).
+  when: virtual_host.verify_upstream_tls | default(false) | bool
+
+- name: Virtual-host | stat upstream trust bundle
+  ansible.builtin.stat:
+    path: "{{ virtual_host.proxy_ssl_trusted_certificate }}"
+  register: vhost_upstream_ca_stat
+  when: >-
+    virtual_host.verify_upstream_tls | default(false) | bool and
+    virtual_host.proxy_ssl_trusted_certificate is defined
+
+- name: Virtual-host | validate upstream TLS verification contract (trust bundle present on proxy host)
+  ansible.builtin.assert:
+    that: vhost_upstream_ca_stat.stat.exists | default(false)
+    fail_msg: >-
+      vhost {{ virtual_host.name }} enables verify_upstream_tls but its trust bundle
+      {{ virtual_host.proxy_ssl_trusted_certificate }} does not exist on the proxy host.
+  when: >-
+    virtual_host.verify_upstream_tls | default(false) | bool and
+    virtual_host.proxy_ssl_trusted_certificate is defined
+
+- name: Virtual-host | validate upstream TLS verification contract (upstream_hostname for redirected upstreams)
+  ansible.builtin.assert:
+    that: >-
+      virtual_host.upstream_hostname is defined and
+      virtual_host.upstream_hostname | length > 0
+    fail_msg: >-
+      vhost {{ virtual_host.name }} enables verify_upstream_tls with redirect_on_group_machine_ip
+      but declares no upstream_hostname (the socat container IP would otherwise be used as the
+      SNI/verification name, which can never match a backend certificate SAN).
+  when: >-
+    virtual_host.verify_upstream_tls | default(false) | bool and
+    virtual_host.redirect_on_group_machine_ip is defined
+
+- name: Virtual-host | stage upstream trust bundle into nginx-proxy certs mount
+  ansible.builtin.copy:
+    src: "{{ virtual_host.proxy_ssl_trusted_certificate }}"
+    dest: "{{ docker_shared_data_nginx_proxy_certs_path }}/{{ virtual_host.proxy_ssl_trusted_certificate | basename }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: '0644'
+  become: true
+  when: >-
+    virtual_host.verify_upstream_tls | default(false) | bool and
+    virtual_host.proxy_ssl_trusted_certificate is defined
+
 - name: Virtual-host | copy virtualHost configuration
   ansible.builtin.template:
     src: vhost.j2

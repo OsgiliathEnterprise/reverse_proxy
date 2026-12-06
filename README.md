@@ -48,6 +48,20 @@ virtual_hosts:
 
 Tested end-to-end in the [fedora_cockpit molecule scenarios](../tcharl.fedora_cockpit/molecule/default).
 
+Verifying the upstream's TLS certificate (opt-in per vhost; the options below are only read when `verify_upstream_tls` is true):
+
+```
+virtual_hosts:
+  - name: cockpit.osgiliath.test
+    redirect_on_group_machine_ip: cockpit # inventory group (or host) of the backend
+    proto: https
+    verify_upstream_tls: True # enable upstream certificate verification for this vhost
+    proxy_ssl_trusted_certificate: /etc/pki/ca-trust/source/anchors/ipa-ca.pem # CA bundle on the proxy host, staged into the nginx-proxy container at /etc/nginx/certs/<basename>
+    upstream_hostname: cockpit.osgiliath.test # SNI + verification name; required for redirect vhosts (their PROXY_PASS targets a socat container IP)
+```
+
+With `verify_upstream_tls` enabled the converge fails early if the vhost proto is not `https`, the trust bundle path does not exist on the proxy host, or a redirect vhost declares no `upstream_hostname`. For hostname-based upstreams `upstream_hostname` defaults to the host part of `upstream`. Vhosts without these options keep today's behavior: no verification directives are rendered and nothing is staged.
+
 Requirements
 ------------
 
