@@ -1,20 +1,36 @@
+{% if virtual_host.authenticating_proxy_headers | default(false) | bool %}
+# Remove every client-supplied Authenticating-Proxy header before translation.
+more_clear_input_headers '{{ virtual_host.auth_proxy_clear_headers_pattern | default("X-Remote-*") }}';
+if ($auth_edge_status_{{ vhost_auth_slug }} = 401) { return 401; }
+if ($auth_edge_status_{{ vhost_auth_slug }} = 403) { return 403; }
+proxy_set_header {{ virtual_host.auth_proxy_user_header | default('X-Remote-User') }} $auth_user_{{ vhost_auth_slug }};
+proxy_set_header {{ virtual_host.auth_proxy_group_header | default('X-Remote-Group') }} $auth_group_{{ vhost_auth_slug }};
+proxy_set_header Authorization $auth_authorization_{{ vhost_auth_slug }};
+{% endif %}
+
 {% if upstream is defined %}
     {% if upstream.split(':').0 | ansible.utils.ipaddr == False %}
 proxy_set_header Host {{ upstream }};
-proxy_set_header Referer {{ virtual_host.proto | default('http') }}://{{ upstream }}{{ virtual_host.referer_suffix | default(omit) }};
+proxy_set_header Referer {{ virtual_host.proto | default('http') }}://{{ upstream }}{{ virtual_host.referer_suffix | default('') }};
 proxy_cookie_domain {{ upstream }} {{ virtual_host.name }};
     {% endif %}
 # proxy_redirect ~^{{ virtual_host.proto  | default('http') }}://{{ upstream | regex_replace('\.', '\\.') }}([^_]*)$ $scheme://{{ virtual_host.name }}$1;
 {% endif %}
 
-proxy_read_timeout 900;
+proxy_read_timeout {{ virtual_host.proxy_read_timeout | default(900) }};
 proxy_set_header        X-Real-IP $remote_addr;
 proxy_set_header        X-Forwarded-For $proxy_add_x_forwarded_for;
 proxy_set_header        X-Forwarded-Proto $scheme;
+{% if virtual_host.proxy_streaming | default(false) | bool %}
+proxy_set_header        Upgrade $http_upgrade;
+proxy_set_header        Connection $proxy_connection;
+proxy_buffering         off;
+proxy_request_buffering off;
+{% endif %}
 proxy_connect_timeout   150;
-proxy_send_timeout	100;
+proxy_send_timeout {{ virtual_host.proxy_send_timeout | default(100) }};
 proxy_buffers           4 32k;
-client_max_body_size    200M;
+client_max_body_size {{ virtual_host.client_max_body_size | default('200M') }};
 client_body_buffer_size 512k;
 keepalive_timeout	5;
 {% if virtual_host.additional_nginx_headers is defined %}
@@ -22,9 +38,14 @@ keepalive_timeout	5;
 {{ item }};
     {% endfor %}
 {% endif %}
+{% if virtual_host.proxy_ssl_certificate is defined or virtual_host.ipa_upstream_client_cert is defined %}
+proxy_ssl_certificate /etc/nginx/certs/{{ virtual_host.name }}-upstream-client.crt;
+proxy_ssl_certificate_key /etc/nginx/certs/{{ virtual_host.name }}-upstream-client.key;
+{% endif %}
 {% if virtual_host.verify_upstream_tls | default(false) | bool %}
 proxy_ssl_verify on;
-proxy_ssl_trusted_certificate /etc/nginx/certs/{{ virtual_host.proxy_ssl_trusted_certificate | basename }};
+proxy_ssl_trusted_certificate /etc/nginx/certs/{{ virtual_host.proxy_ssl_trusted_certificate_name | default(virtual_host.proxy_ssl_trusted_certificate | basename) }};
+proxy_ssl_verify_depth {{ virtual_host.proxy_ssl_verify_depth | default(2) }};
 proxy_ssl_server_name on;
 proxy_ssl_name {{ virtual_host.upstream_hostname | default(upstream.split(':')[0] if upstream is defined else '') }};
 {% endif %}

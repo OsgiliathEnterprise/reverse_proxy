@@ -1,0 +1,50 @@
+# HTTP-level authentication maps for {{ virtual_host.name }}.
+# The slug is alphanumeric/underscore so it is valid in NGINX variable names.
+{% set slug = vhost_auth_slug %}
+{% if virtual_host.expected_client_issuer_cn is defined and virtual_host.expected_client_issuer_cn | length > 0 %}
+# Pin both successful chain verification and the immediate issuer CN. The two
+# patterns accept RFC 2253 comma-separated and legacy slash-separated DNs,
+# regardless of RDN order or optional post-comma whitespace.
+map "$ssl_client_verify:$ssl_client_i_dn" $auth_cert_ok_{{ slug }} {
+    default 0;
+    ~^SUCCESS:(?:[^,]*,\s*)*CN={{ virtual_host.expected_client_issuer_cn | regex_escape }}(?:,|$) 1;
+    ~^SUCCESS:(?:[^/]*/)*CN={{ virtual_host.expected_client_issuer_cn | regex_escape }}(?:/|$) 1;
+}
+{% else %}
+map $ssl_client_verify $auth_cert_ok_{{ slug }} {
+    default 0;
+    SUCCESS 1;
+}
+{% endif %}
+
+# Extract identity only from a certificate that passed both checks. Each map
+# accepts CN/O in either RDN order and in either DN representation.
+map "$auth_cert_ok_{{ slug }}:$ssl_client_s_dn" $auth_user_{{ slug }} {
+    default "";
+    ~^1:(?:[^,]*,\s*)*CN=([^,]+)(?:,|$) $1;
+    ~^1:(?:[^/]*/)*CN=([^/]+)(?:/|$) $1;
+}
+map "$auth_cert_ok_{{ slug }}:$ssl_client_s_dn" $auth_group_{{ slug }} {
+    default "";
+    ~^1:(?:[^,]*,\s*)*O=([^,]+)(?:,|$) $1;
+    ~^1:(?:[^/]*/)*O=([^/]+)(?:/|$) $1;
+}
+
+# 200 means an authenticated request may proceed. A failed/wrong-issuer
+# certificate is 403; anonymous or non-Bearer requests are 401. A non-empty
+# Bearer token (RFC 9110 case-insensitive scheme) is accepted only when no
+# client certificate was presented.
+map "$ssl_client_verify:$auth_cert_ok_{{ slug }}:$http_authorization" $auth_edge_status_{{ slug }} {
+    default 401;
+    ~^SUCCESS:1: 200;
+    ~^NONE:0:[Bb]earer[[:space:]]+[^[:space:]] 200;
+    ~^NONE:0: 401;
+    ~:0: 403;
+}
+
+# Valid certificates suppress Authorization; certificate-less Bearer requests
+# retain it for the upstream. Failed certificates are rejected by the edge map.
+map "$auth_cert_ok_{{ slug }}:$ssl_client_verify" $auth_authorization_{{ slug }} {
+    default "";
+    0:NONE $http_authorization;
+}

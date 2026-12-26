@@ -1,0 +1,10 @@
+[Unit]
+Description=Renew IPA-issued reverse-proxy certificates with service keytabs
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+StateDirectory={{ reverse_proxy_renewal_state_dir | basename }}
+Environment=KRB5CCNAME=FILE:{{ reverse_proxy_renewal_state_dir }}/ccache
+ExecStart=/usr/local/sbin/reverse-proxy-cert-renew.sh

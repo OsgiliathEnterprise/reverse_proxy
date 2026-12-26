@@ -1,0 +1,323 @@
+---
+# Fail-closed validation across all virtual_hosts before any directory, file,
+# firewall rule, or container mutation runs.
+
+- name: Preflight | validate virtual host names
+  ansible.builtin.assert:
+    that:
+      - virtual_host.name is defined
+      - virtual_host.name | string | length > 0
+      - virtual_host.name is match('^[A-Za-z0-9._-]+$')
+    fail_msg: >-
+      every virtual_hosts entry must declare a non-empty hostname-safe name
+      (got "{{ virtual_host.name | default('') }}").
+  loop: "{{ virtual_hosts }}"
+  loop_control:
+    loop_var: virtual_host
+    label: "{{ virtual_host.name | default('<unnamed>') }}"
+
+- name: Preflight | validate authenticating-proxy prerequisites and header names
+  ansible.builtin.assert:
+    that:
+      - virtual_host.verify_client_tls | default(false) | bool
+      - (virtual_host.auth_proxy_user_header | default('X-Remote-User')) is match('^[A-Za-z0-9-]+$')
+      - (virtual_host.auth_proxy_group_header | default('X-Remote-Group')) is match('^[A-Za-z0-9-]+$')
+      - (virtual_host.auth_proxy_clear_headers_pattern | default('X-Remote-*')) is match('^[A-Za-z0-9*-]+$')
+    fail_msg: >-
+      vhost {{ virtual_host.name }} enables authenticating_proxy_headers, which
+      requires verify_client_tls: true and valid HTTP header names.
+  loop: "{{ virtual_hosts }}"
+  loop_control:
+    loop_var: virtual_host
+    label: "{{ virtual_host.name }}"
+  when: >-
+    virtual_host.state | default('present') == 'present' and
+    virtual_host.authenticating_proxy_headers | default(false) | bool
+
+- name: Preflight | validate client CA declarations
+  ansible.builtin.assert:
+    that: >-
+      virtual_host.ssl_client_certificate is defined and
+      virtual_host.ssl_client_certificate | length > 0 and
+      virtual_host.ssl_client_certificate is match('^/')
+    fail_msg: >-
+      vhost {{ virtual_host.name }} enables verify_client_tls but must declare
+      ssl_client_certificate as an absolute path of a trusted CA bundle on the proxy host.
+  loop: "{{ virtual_hosts }}"
+  loop_control:
+    loop_var: virtual_host
+    label: "{{ virtual_host.name }}"
+  when: >-
+    virtual_host.state | default('present') == 'present' and
+    virtual_host.verify_client_tls | default(false) | bool
+
+- name: Preflight | stat client CA bundles
+  ansible.builtin.stat:
+    path: "{{ virtual_host.ssl_client_certificate }}"
+  become: true
+  loop: "{{ virtual_hosts }}"
+  loop_control:
+    loop_var: virtual_host
+    label: "{{ virtual_host.name }}"
+  register: reverse_proxy_client_ca_preflight
+  when: >-
+    virtual_host.state | default('present') == 'present' and
+    virtual_host.verify_client_tls | default(false) | bool
+
+- name: Preflight | reject missing client CA bundles
+  ansible.builtin.assert:
+    that: item.stat.exists | default(false)
+    fail_msg: >-
+      vhost {{ item.virtual_host.name }} enables verify_client_tls but its CA bundle
+      {{ item.virtual_host.ssl_client_certificate }} does not exist on the proxy host.
+  loop: "{{ reverse_proxy_client_ca_preflight.results }}"
+  loop_control:
+    loop_var: item
+    label: "{{ item.virtual_host.name | default('client CA') }}"
+  when: not (item.skipped | default(false) | bool)
+
+- name: Preflight | validate upstream client certificate declarations
+  ansible.builtin.assert:
+    that:
+      - virtual_host.ipa_upstream_client_cert is not defined or
+        (virtual_host.proxy_ssl_certificate is not defined and
+         virtual_host.proxy_ssl_certificate_key is not defined)
+      - virtual_host.proxy_ssl_certificate is not defined or
+        virtual_host.proxy_ssl_certificate_key is defined
+      - virtual_host.proxy_ssl_certificate_key is not defined or
+        virtual_host.proxy_ssl_certificate is defined
+      - virtual_host.proxy_ssl_certificate is not defined or
+        virtual_host.proxy_ssl_certificate is match('^/')
+      - virtual_host.proxy_ssl_certificate_key is not defined or
+        virtual_host.proxy_ssl_certificate_key is match('^/')
+      - virtual_host.proto | default('http') == 'https'
+    fail_msg: >-
+      vhost {{ virtual_host.name }} must declare either a paired absolute
+      proxy_ssl_certificate/proxy_ssl_certificate_key or ipa_upstream_client_cert
+      (not both), and upstream mTLS requires proto: https.
+  loop: "{{ virtual_hosts }}"
+  loop_control:
+    loop_var: virtual_host
+    label: "{{ virtual_host.name }}"
+  when: >-
+    virtual_host.state | default('present') == 'present' and (
+      virtual_host.proxy_ssl_certificate is defined or
+      virtual_host.proxy_ssl_certificate_key is defined or
+      virtual_host.ipa_upstream_client_cert is defined
+    )
+
+- name: Preflight | stat static upstream client certificates
+  ansible.builtin.stat:
+    path: "{{ virtual_host.proxy_ssl_certificate }}"
+  become: true
+  loop: "{{ virtual_hosts }}"
+  loop_control:
+    loop_var: virtual_host
+    label: "{{ virtual_host.name }}"
+  register: reverse_proxy_upstream_cert_preflight
+  when: >-
+    virtual_host.state | default('present') == 'present' and
+    virtual_host.proxy_ssl_certificate is defined and
+    virtual_host.ipa_upstream_client_cert is not defined
+
+- name: Preflight | stat static upstream client private keys
+  ansible.builtin.stat:
+    path: "{{ virtual_host.proxy_ssl_certificate_key }}"
+  become: true
+  loop: "{{ virtual_hosts }}"
+  loop_control:
+    loop_var: virtual_host
+    label: "{{ virtual_host.name }}"
+  register: reverse_proxy_upstream_key_preflight
+  when: >-
+    virtual_host.state | default('present') == 'present' and
+    virtual_host.proxy_ssl_certificate_key is defined and
+    virtual_host.ipa_upstream_client_cert is not defined
+
+- name: Preflight | reject missing static upstream client certificates or keys
+  ansible.builtin.assert:
+    that: item.stat.exists | default(false)
+    fail_msg: >-
+      vhost {{ item.virtual_host.name }} static upstream client certificate or key
+      is missing on the proxy host.
+  loop: >-
+    {{ reverse_proxy_upstream_cert_preflight.results +
+       reverse_proxy_upstream_key_preflight.results }}
+  loop_control:
+    loop_var: item
+    label: "{{ item.virtual_host.name | default('upstream client cert') }}"
+  when: not (item.skipped | default(false) | bool)
+
+- name: Preflight | validate IPA certificate declarations
+  ansible.builtin.assert:
+    that:
+      - virtual_host.ipa_upstream_client_cert is not defined or (
+          virtual_host.ipa_upstream_client_cert.ca is defined and
+          virtual_host.ipa_upstream_client_cert.ca | length > 0 and
+          virtual_host.ipa_upstream_client_cert.principal is defined and
+          virtual_host.ipa_upstream_client_cert.principal | length > 0 and
+          virtual_host.ipa_upstream_client_cert.profile_id is defined and
+          virtual_host.ipa_upstream_client_cert.profile_id | length > 0
+        )
+      - not (virtual_host.ipa_frontend_cert | default(false) | bool) or
+        not (virtual_host.gen_certs | default(false) | bool)
+      - not (
+          virtual_host.ipa_upstream_client_cert is defined and
+          virtual_host.ipa_frontend_cert | default(false) | bool
+        ) or
+        (virtual_host.ipa_upstream_client_cert.principal | default('') ==
+         'HTTPS/' ~ virtual_host.name)
+    fail_msg: >-
+      vhost {{ virtual_host.name }} must provide ca, principal and profile_id
+      in ipa_upstream_client_cert. ipa_frontend_cert requires gen_certs: false.
+      When both certificate kinds are enabled, the upstream principal must be
+      HTTPS/{{ virtual_host.name }} so they share the canonical vhost keytab.
+  loop: "{{ virtual_hosts }}"
+  loop_control:
+    loop_var: virtual_host
+    label: "{{ virtual_host.name }}"
+  when: >-
+    virtual_host.state | default('present') == 'present' and (
+      virtual_host.ipa_upstream_client_cert is defined or
+      virtual_host.ipa_frontend_cert | default(false) | bool
+    )
+
+- name: Preflight | validate upstream TLS verification declarations
+  ansible.builtin.assert:
+    that:
+      - virtual_host.proto | default('http') == 'https'
+      - virtual_host.proxy_ssl_trusted_certificate is defined
+      - virtual_host.proxy_ssl_trusted_certificate | length > 0
+      - virtual_host.proxy_ssl_trusted_certificate is match('^/')
+      - (virtual_host.proxy_ssl_trusted_certificate_name | default('ca.crt')) is match('^[A-Za-z0-9._-]+$')
+      - virtual_host.redirect_on_group_machine_ip is not defined or (
+          virtual_host.upstream_hostname is defined and
+          virtual_host.upstream_hostname | length > 0
+        )
+    fail_msg: >-
+      vhost {{ virtual_host.name }} enables verify_upstream_tls, which requires
+      proto: https, an absolute proxy_ssl_trusted_certificate path, and
+      upstream_hostname whenever redirect_on_group_machine_ip is used.
+  loop: "{{ virtual_hosts }}"
+  loop_control:
+    loop_var: virtual_host
+    label: "{{ virtual_host.name }}"
+  when: >-
+    virtual_host.state | default('present') == 'present' and
+    virtual_host.verify_upstream_tls | default(false) | bool
+
+- name: Preflight | stat upstream TLS trust bundles
+  ansible.builtin.stat:
+    path: "{{ virtual_host.proxy_ssl_trusted_certificate }}"
+  become: true
+  loop: "{{ virtual_hosts }}"
+  loop_control:
+    loop_var: virtual_host
+    label: "{{ virtual_host.name }}"
+  register: reverse_proxy_upstream_ca_preflight
+  when: >-
+    virtual_host.state | default('present') == 'present' and
+    virtual_host.verify_upstream_tls | default(false) | bool
+
+- name: Preflight | reject missing upstream TLS trust bundles
+  ansible.builtin.assert:
+    that: item.stat.exists | default(false)
+    fail_msg: >-
+      vhost {{ item.virtual_host.name }} enables verify_upstream_tls but its trust bundle
+      {{ item.virtual_host.proxy_ssl_trusted_certificate }} does not exist on the proxy host.
+  loop: "{{ reverse_proxy_upstream_ca_preflight.results }}"
+  loop_control:
+    loop_var: item
+    label: "{{ item.virtual_host.name | default('upstream CA') }}"
+  when: not (item.skipped | default(false) | bool)
+
+- name: Preflight | validate external non-container upstream target
+  ansible.builtin.assert:
+    that: >-
+      virtual_host.upstream is defined and
+      virtual_host.upstream | string | length > 0
+    fail_msg: >-
+      vhost {{ virtual_host.name }} sets container: false without
+      redirect_on_group_machine_ip, so it must declare a non-empty upstream.
+  loop: "{{ virtual_hosts }}"
+  loop_control:
+    loop_var: virtual_host
+    label: "{{ virtual_host.name }}"
+  when: >-
+    virtual_host.state | default('present') == 'present' and
+    virtual_host.container is defined and
+    not (virtual_host.container | bool) and
+    virtual_host.redirect_on_group_machine_ip is not defined
+
+- name: Preflight | check persisted metadata directory for CA filename collisions
+  ansible.builtin.stat:
+    path: "{{ docker_shared_data_nginx_proxy_meta_path }}"
+  become: true
+  register: reverse_proxy_preflight_meta_stat
+
+- name: Preflight | find persisted metadata files for CA collision check
+  ansible.builtin.find:
+    paths: "{{ docker_shared_data_nginx_proxy_meta_path }}"
+    patterns: "*.json"
+    file_type: file
+  become: true
+  register: reverse_proxy_preflight_meta_files
+  when: reverse_proxy_preflight_meta_stat.stat.exists
+
+- name: Preflight | read persisted metadata files for CA collision check
+  ansible.builtin.slurp:
+    src: "{{ item.path }}"
+  become: true
+  loop: "{{ reverse_proxy_preflight_meta_files.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path }}"
+  register: reverse_proxy_preflight_meta_docs
+  when: reverse_proxy_preflight_meta_stat.stat.exists
+
+- name: Preflight | build effective upstream CA staging map
+  ansible.builtin.set_fact:
+    reverse_proxy_preflight_ca_entries: >-
+      {%- set by_vhost = {} -%}
+      {%- for doc in reverse_proxy_preflight_meta_docs.results | default([]) -%}
+        {%- if doc.content is defined -%}
+          {%- set parsed = doc.content | b64decode | from_json -%}
+          {%- if parsed.upstream_ca_staged is defined and parsed.upstream_ca_staged | length > 0 -%}
+            {%- set _ = by_vhost.update({parsed.name: {'staged': parsed.upstream_ca_staged, 'source': parsed.upstream_ca_source}}) -%}
+          {%- endif -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {%- for vh in virtual_hosts -%}
+        {%- if (vh.state | default('present')) == 'absent' -%}
+          {%- set _ = by_vhost.pop(vh.name, None) -%}
+        {%- elif vh.verify_upstream_tls | default(false) | bool -%}
+          {%- set _ = by_vhost.update({
+            vh.name: {
+              'staged': vh.proxy_ssl_trusted_certificate_name | default(vh.proxy_ssl_trusted_certificate | basename),
+              'source': vh.proxy_ssl_trusted_certificate
+            }
+          }) -%}
+        {%- else -%}
+          {%- set _ = by_vhost.pop(vh.name, None) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ by_vhost | dict2items }}
+
+- name: Preflight | reject colliding upstream CA staged filenames from distinct source paths
+  ansible.builtin.assert:
+    that: >-
+      (reverse_proxy_preflight_ca_entries
+       | map(attribute='value')
+       | selectattr('staged', 'equalto', item)
+       | map(attribute='source')
+       | unique
+       | list
+       | length) <= 1
+    fail_msg: >-
+      multiple virtual hosts stage different proxy_ssl_trusted_certificate files
+      under /etc/nginx/certs/{{ item }}; set proxy_ssl_trusted_certificate_name
+      to a unique filename per trust bundle.
+  loop: >-
+    {{ reverse_proxy_preflight_ca_entries
+       | map(attribute='value.staged')
+       | unique
+       | list }}

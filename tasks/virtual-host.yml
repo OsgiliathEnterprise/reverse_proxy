@@ -1,170 +1,326 @@
 ---
 
-# Upstream TLS verification (opt-in per vhost via verify_upstream_tls): the contract is
-# validated first, so a broken declaration fails before any file is written. The trust
-# bundle is staged into the nginx-proxy certs mount (mounted at /etc/nginx/certs in the
-# container) before the proxy starts; the proxy_ssl_* directives are rendered by
-# vhost_location.j2 for opting-in vhosts only.
+- name: Remove virtual host
+  when: virtual_host.state | default('present') == 'absent'
+  block:
+    - name: Find virtual host configuration files to remove
+      ansible.builtin.find:
+        paths: "{{ docker_shared_data_nginx_proxy_vhosts_path }}"
+        patterns:
+          - "{{ virtual_host.name }}"
+          - "{{ virtual_host.name }}_*"
+        file_type: file
+      register: vhost_config_files_to_remove
+      become: true
 
-- name: Virtual-host | validate upstream TLS verification contract (proto must be https)
-  ansible.builtin.assert:
-    that: virtual_host.proto | default('http') == 'https'
-    fail_msg: >-
-      vhost {{ virtual_host.name }} enables verify_upstream_tls but its proto is
-      "{{ virtual_host.proto | default('http') }}"; upstream TLS verification requires proto https.
-  when: virtual_host.verify_upstream_tls | default(false) | bool
+    - name: Find virtual host conf.d files to remove
+      ansible.builtin.find:
+        paths: "{{ docker_shared_data_nginx_proxy_confd_path }}"
+        patterns: "10-auth-proxy-{{ virtual_host.name }}.conf"
+        file_type: file
+      register: vhost_conf_files_to_remove
+      become: true
 
-- name: Virtual-host | validate upstream TLS verification contract (trust bundle declared)
-  ansible.builtin.assert:
-    that: >-
-      virtual_host.proxy_ssl_trusted_certificate is defined and
-      virtual_host.proxy_ssl_trusted_certificate | length > 0
-    fail_msg: >-
-      vhost {{ virtual_host.name }} enables verify_upstream_tls but declares no
-      proxy_ssl_trusted_certificate (absolute path of the CA bundle on the proxy host).
-  when: virtual_host.verify_upstream_tls | default(false) | bool
+    - name: Remove virtual host configuration files
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ vhost_config_files_to_remove.files + vhost_conf_files_to_remove.files }}"
+      loop_control:
+        label: "{{ item.path }}"
+      notify: Reload nginx-proxy
+      become: true
 
-- name: Virtual-host | stat upstream trust bundle
-  ansible.builtin.stat:
-    path: "{{ virtual_host.proxy_ssl_trusted_certificate }}"
-  register: vhost_upstream_ca_stat
-  when: >-
-    virtual_host.verify_upstream_tls | default(false) | bool and
-    virtual_host.proxy_ssl_trusted_certificate is defined
+    - name: Remove virtual host staged PKI files
+      ansible.builtin.file:
+        path: "{{ docker_shared_data_nginx_proxy_certs_path }}/{{ item }}"
+        state: absent
+      loop:
+        - "{{ virtual_host.name }}.crt"
+        - "{{ virtual_host.name }}.key"
+        - "{{ virtual_host.name }}-client-ca.crt"
+        - "{{ virtual_host.name }}-upstream-client.crt"
+        - "{{ virtual_host.name }}-upstream-client.key"
+      notify: Reload nginx-proxy
+      become: true
 
-- name: Virtual-host | validate upstream TLS verification contract (trust bundle present on proxy host)
-  ansible.builtin.assert:
-    that: vhost_upstream_ca_stat.stat.exists | default(false)
-    fail_msg: >-
-      vhost {{ virtual_host.name }} enables verify_upstream_tls but its trust bundle
-      {{ virtual_host.proxy_ssl_trusted_certificate }} does not exist on the proxy host.
-  when: >-
-    virtual_host.verify_upstream_tls | default(false) | bool and
-    virtual_host.proxy_ssl_trusted_certificate is defined
+    - name: Stat local IPA PKI directory for virtual host cleanup
+      ansible.builtin.stat:
+        path: "{{ reverse_proxy_pki_path }}"
+      register: vhost_local_pki_dir_stat
+      become: true
 
-- name: Virtual-host | validate upstream TLS verification contract (upstream_hostname for redirected upstreams)
-  ansible.builtin.assert:
-    that: >-
-      virtual_host.upstream_hostname is defined and
-      virtual_host.upstream_hostname | length > 0
-    fail_msg: >-
-      vhost {{ virtual_host.name }} enables verify_upstream_tls with redirect_on_group_machine_ip
-      but declares no upstream_hostname (the socat container IP would otherwise be used as the
-      SNI/verification name, which can never match a backend certificate SAN).
-  when: >-
-    virtual_host.verify_upstream_tls | default(false) | bool and
-    virtual_host.redirect_on_group_machine_ip is defined
+    - name: Find local IPA PKI artifacts and renewal descriptors to remove
+      ansible.builtin.find:
+        paths: "{{ reverse_proxy_pki_path }}"
+        patterns:
+          - "{{ virtual_host.name }}.keytab"
+          - "{{ virtual_host.name }}-frontend.*"
+          - "{{ virtual_host.name }}-upstream-client.*"
+        file_type: file
+      register: vhost_local_pki_files_to_remove
+      become: true
+      when: vhost_local_pki_dir_stat.stat.exists
 
-- name: Virtual-host | stage upstream trust bundle into nginx-proxy certs mount
-  ansible.builtin.copy:
-    src: "{{ virtual_host.proxy_ssl_trusted_certificate }}"
-    dest: "{{ docker_shared_data_nginx_proxy_certs_path }}/{{ virtual_host.proxy_ssl_trusted_certificate | basename }}"
-    remote_src: true
-    owner: root
-    group: root
-    mode: '0644'
-  become: true
-  when: >-
-    virtual_host.verify_upstream_tls | default(false) | bool and
-    virtual_host.proxy_ssl_trusted_certificate is defined
+    - name: Remove local IPA PKI artifacts and renewal descriptors
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ vhost_local_pki_files_to_remove.files | default([]) }}"
+      loop_control:
+        label: "{{ item.path }}"
+      become: true
 
-- name: Virtual-host | copy virtualHost configuration
-  ansible.builtin.template:
-    src: vhost.j2
-    dest: "{{ docker_shared_data_nginx_proxy_vhosts_path }}/{{ virtual_host.name }}"
-    owner: root
-    group: root
-    mode: '0644'
-  become: true
+    - name: Remove virtual host metadata fragment
+      ansible.builtin.file:
+        path: "{{ docker_shared_data_nginx_proxy_meta_path }}/{{ virtual_host.name }}.json"
+        state: absent
+      notify: Reload nginx-proxy
+      become: true
 
-- name: Virtual-host | domain location configuration
-  ansible.builtin.template:
-    src: vhost_location.j2
-    dest: "{{ docker_shared_data_nginx_proxy_vhosts_path }}/{{ virtual_host.name }}_location"
-    owner: root
-    group: root
-    mode: '0644'
-  when: not virtual_host.redirect_on_group_machine_ip is defined
-  vars:
-    upstream: "{{ virtual_host.upstream }}"
-  become: true
+    - name: Remove virtual host socat container
+      community.docker.docker_container:
+        name: "{{ virtual_host.name }}"
+        state: absent
+      notify: Reload nginx-proxy
+      become: true
 
-- name: Virtual-host | resolve group machine
-  ansible.builtin.set_fact:
-    group_machine_name: "{{ (groups[virtual_host.redirect_on_group_machine_ip] | default([virtual_host.redirect_on_group_machine_ip])) | first }}"
-  when: virtual_host.redirect_on_group_machine_ip is defined
+- name: Configure virtual host
+  when: virtual_host.state | default('present') == 'present'
+  block:
+    - name: Virtual-host | stage static upstream client certificate
+      ansible.builtin.copy:
+        src: "{{ virtual_host.proxy_ssl_certificate }}"
+        dest: >-
+          {{ docker_shared_data_nginx_proxy_certs_path }}/{{ virtual_host.name }}-upstream-client.crt
+        remote_src: true
+        owner: root
+        group: root
+        mode: '0644'
+      become: true
+      notify: Reload nginx-proxy
+      when: >-
+        virtual_host.proxy_ssl_certificate is defined and
+        virtual_host.ipa_upstream_client_cert is not defined
 
-- name: Virtual-host | gather facts of group machine
-  ansible.builtin.setup:
-  # default() guard on purpose: inside an include_tasks+loop (observed on
-  # ansible-core 2.22), delegate_to is templated before `when` is evaluated, so the
-  # bare variable would fatal with "group_machine_name is undefined" for every vhost
-  # without a redirect target. When the task actually runs, group_machine_name is
-  # always set by the resolve task above, so the default never takes effect.
-  delegate_to: "{{ group_machine_name | default(inventory_hostname) }}"
-  delegate_facts: true
-  # Single-expression when on purpose (not a list): in this include+loop context,
-  # list-form conditions are all templated even when an earlier one is false, so the
-  # hostvars lookup below would fatal for vhosts without a redirect target. Jinja
-  # `and` short-circuits instead.
-  when: >-
-    virtual_host.redirect_on_group_machine_ip is defined and
-    hostvars[group_machine_name]['ansible_facts']['default_ipv4'] is not defined
+    - name: Virtual-host | stage static upstream client private key
+      ansible.builtin.copy:
+        src: "{{ virtual_host.proxy_ssl_certificate_key }}"
+        dest: >-
+          {{ docker_shared_data_nginx_proxy_certs_path }}/{{ virtual_host.name }}-upstream-client.key
+        remote_src: true
+        owner: root
+        group: root
+        mode: '0600'
+      become: true
+      notify: Reload nginx-proxy
+      when: >-
+        virtual_host.proxy_ssl_certificate_key is defined and
+        virtual_host.ipa_upstream_client_cert is not defined
 
-- name: Virtual-host | register potential host IP
-  ansible.builtin.set_fact:
-    group_machines_fact:
-      msg: "{{ (hostvars[group_machine_name]['ansible_facts'][virtual_host.nic_name]['ipv4']['address'] if virtual_host.nic_name is defined else hostvars[group_machine_name]['ansible_facts']['default_ipv4']['address']) }}"
-  when:
-   - virtual_host.redirect_on_group_machine_ip is defined
+    - name: Virtual-host | remove stale staged upstream client credentials when disabled
+      ansible.builtin.file:
+        path: "{{ docker_shared_data_nginx_proxy_certs_path }}/{{ item }}"
+        state: absent
+      loop:
+        - "{{ virtual_host.name }}-upstream-client.crt"
+        - "{{ virtual_host.name }}-upstream-client.key"
+      become: true
+      notify: Reload nginx-proxy
+      when: >-
+        virtual_host.proxy_ssl_certificate is not defined and
+        virtual_host.ipa_upstream_client_cert is not defined
 
-- name: Virtual-host | domain location configuration with redirection
-  ansible.builtin.template:
-    src: vhost_location.j2
-    dest: "{{ docker_shared_data_nginx_proxy_vhosts_path }}/{{ virtual_host.name }}_location"
-    owner: root
-    group: root
-    mode: '0644'
-  vars:
-    upstream: "{{ group_machines_fact.msg }}"
-  when: virtual_host.redirect_on_group_machine_ip is defined
-  become: true
+    - name: Virtual-host | manage IPA-issued certificates
+      ansible.builtin.include_tasks: ipa-certificates.yml
 
-- name: Virtual-host | create random seed for port
-  ansible.builtin.debug:
-    msg: "{{ 65534 | random(1025) }}"
-  register: proxy_container_port
+    - name: Virtual-host | compute upstream trust bundle staged filename
+      ansible.builtin.set_fact:
+        vhost_upstream_ca_staged_name: >-
+          {{ virtual_host.proxy_ssl_trusted_certificate_name
+             | default(virtual_host.proxy_ssl_trusted_certificate | basename)
+             if (virtual_host.verify_upstream_tls | default(false) | bool)
+             else '' }}
 
-- name: Virtual-host | compute upstream host and port
-  ansible.builtin.set_fact:
-    vhost_upstream_host: "{{ virtual_host.upstream.split(':') | first if virtual_host.upstream is defined else group_machines_fact.msg }}"
-    vhost_upstream_port: >-
-      {{ virtual_host.upstream_port
-         if virtual_host.upstream_port is defined
-         else (virtual_host.upstream.split(':')[1]
-               if virtual_host.upstream is defined and (virtual_host.upstream.split(':') | length > 1)
-               else ('443' if virtual_host.proto | default('http') == 'https' else '80')) }}
+    - name: Virtual-host | stage upstream trust bundle into nginx-proxy certs mount
+      ansible.builtin.copy:
+        src: "{{ virtual_host.proxy_ssl_trusted_certificate }}"
+        dest: "{{ docker_shared_data_nginx_proxy_certs_path }}/{{ vhost_upstream_ca_staged_name }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: '0644'
+      become: true
+      notify: Reload nginx-proxy
+      when: >-
+        virtual_host.verify_upstream_tls | default(false) | bool and
+        virtual_host.proxy_ssl_trusted_certificate is defined
 
-- name: Virtual-host | create socat container if external
-  community.docker.docker_container:
-    name: "{{ virtual_host.name }}"
-    image: alpine/socat
-    restart_policy: "always"
-    published_ports:
-      - '{{ proxy_container_port.msg }}:{{ proxy_container_port.msg }}'
-    command: "-d -d tcp-listen:{{ proxy_container_port.msg }},fork,reuseaddr tcp-connect:{{ vhost_upstream_host }}:{{ vhost_upstream_port }}"
-    volumes: "{{ virtual_host.socat_mounts | default(omit) }}"
-    env:
-      VIRTUAL_HOST: "{{ virtual_host.name }}"
-      LETSENCRYPT_HOST: "{{ virtual_host.name if virtual_host.gen_certs is defined and virtual_host.gen_certs == True else omit }}"
-      VIRTUAL_PROTO: "{{ virtual_host.proto | default('http') }}"
-      VIRTUAL_PORT: "{{ proxy_container_port.msg | string }}"  # will be linked by nginx-proxy
-    state: started
-  changed_when: false # idempotence
-  when: >
-    (
-    (virtual_host.container is defined and
-    not virtual_host.container) or
-    virtual_host.redirect_on_group_machine_ip is defined
-    )
-  become: true
+    - name: Virtual-host | stage client CA bundle into nginx-proxy certs mount
+      ansible.builtin.copy:
+        src: "{{ virtual_host.ssl_client_certificate }}"
+        dest: "{{ docker_shared_data_nginx_proxy_certs_path }}/{{ virtual_host.name }}-client-ca.crt"
+        remote_src: true
+        owner: root
+        group: root
+        mode: '0644'
+      become: true
+      notify: Reload nginx-proxy
+      when: virtual_host.verify_client_tls | default(false) | bool
+
+    - name: Virtual-host | remove stale staged client CA bundle when disabled
+      ansible.builtin.file:
+        path: "{{ docker_shared_data_nginx_proxy_certs_path }}/{{ virtual_host.name }}-client-ca.crt"
+        state: absent
+      become: true
+      notify: Reload nginx-proxy
+      when: not (virtual_host.verify_client_tls | default(false) | bool)
+
+    - name: Virtual-host | compute authentication map slug
+      ansible.builtin.set_fact:
+        vhost_auth_slug: "{{ virtual_host.name | regex_replace('[^a-zA-Z0-9_]', '_') }}_{{ virtual_host.name | hash('sha1') }}"
+
+    - name: Virtual-host | render authentication map configuration
+      ansible.builtin.template:
+        src: auth_proxy_map.conf.j2
+        dest: >-
+          {{ docker_shared_data_nginx_proxy_confd_path }}/10-auth-proxy-{{ virtual_host.name }}.conf
+        owner: root
+        group: root
+        mode: '0644'
+      become: true
+      notify: Reload nginx-proxy
+      when: virtual_host.authenticating_proxy_headers | default(false) | bool
+
+    - name: Virtual-host | remove stale authentication map configuration
+      ansible.builtin.file:
+        path: >-
+          {{ docker_shared_data_nginx_proxy_confd_path }}/10-auth-proxy-{{ virtual_host.name }}.conf
+        state: absent
+      become: true
+      notify: Reload nginx-proxy
+      when: not (virtual_host.authenticating_proxy_headers | default(false) | bool)
+
+    - name: Virtual-host | copy virtualHost configuration
+      ansible.builtin.template:
+        src: vhost.j2
+        dest: "{{ docker_shared_data_nginx_proxy_vhosts_path }}/{{ virtual_host.name }}"
+        owner: root
+        group: root
+        mode: '0644'
+      become: true
+      notify: Reload nginx-proxy
+
+    - name: Virtual-host | domain location configuration
+      ansible.builtin.template:
+        src: vhost_location.j2
+        dest: "{{ docker_shared_data_nginx_proxy_vhosts_path }}/{{ virtual_host.name }}_location"
+        owner: root
+        group: root
+        mode: '0644'
+      when: virtual_host.redirect_on_group_machine_ip is not defined
+      vars:
+        upstream: "{{ virtual_host.upstream | default(omit) }}"
+      become: true
+      notify: Reload nginx-proxy
+
+    - name: Virtual-host | resolve group machine
+      ansible.builtin.set_fact:
+        group_machine_name: "{{ (groups[virtual_host.redirect_on_group_machine_ip] | default([virtual_host.redirect_on_group_machine_ip])) | first }}"
+      when: virtual_host.redirect_on_group_machine_ip is defined
+
+    - name: Virtual-host | gather facts of group machine
+      ansible.builtin.setup:
+      # default() guard on purpose: inside an include_tasks+loop (observed on
+      # ansible-core 2.22), delegate_to is templated before `when` is evaluated, so the
+      # bare variable would fatal with "group_machine_name is undefined" for every vhost
+      # without a redirect target. When the task actually runs, group_machine_name is
+      # always set by the resolve task above, so the default never takes effect.
+      delegate_to: "{{ group_machine_name | default(inventory_hostname) }}"
+      delegate_facts: true
+      # Single-expression when on purpose (not a list): in this include+loop context,
+      # list-form conditions are all templated even when an earlier one is false, so the
+      # hostvars lookup below would fatal for vhosts without a redirect target. Jinja
+      # `and` short-circuits instead.
+      when: >-
+        virtual_host.redirect_on_group_machine_ip is defined and
+        hostvars[group_machine_name]['ansible_facts']['default_ipv4'] is not defined
+
+    - name: Virtual-host | register potential host IP
+      ansible.builtin.set_fact:
+        group_machines_fact:
+          msg: "{{ (hostvars[group_machine_name]['ansible_facts'][virtual_host.nic_name]['ipv4']['address'] if virtual_host.nic_name is defined else hostvars[group_machine_name]['ansible_facts']['default_ipv4']['address']) }}"
+      when:
+       - virtual_host.redirect_on_group_machine_ip is defined
+
+    - name: Virtual-host | domain location configuration with redirection
+      ansible.builtin.template:
+        src: vhost_location.j2
+        dest: "{{ docker_shared_data_nginx_proxy_vhosts_path }}/{{ virtual_host.name }}_location"
+        owner: root
+        group: root
+        mode: '0644'
+      vars:
+        upstream: "{{ group_machines_fact.msg }}"
+      when: virtual_host.redirect_on_group_machine_ip is defined
+      become: true
+      notify: Reload nginx-proxy
+
+    - name: Virtual-host | decide whether socat forwarder container is needed
+      ansible.builtin.set_fact:
+        vhost_needs_socat: >-
+          {{ (virtual_host.container is defined and not (virtual_host.container | bool))
+             or virtual_host.redirect_on_group_machine_ip is defined }}
+
+    - name: Virtual-host | compute deterministic socat port
+      ansible.builtin.set_fact:
+        vhost_socat_port: "{{ 65000 | random(start=10000, seed=virtual_host.name) }}"
+      when: vhost_needs_socat | bool
+
+    - name: Virtual-host | compute upstream host and port
+      ansible.builtin.set_fact:
+        vhost_upstream_host: "{{ virtual_host.upstream.split(':') | first if virtual_host.upstream is defined else group_machines_fact.msg }}"
+        vhost_upstream_port: >-
+          {{ virtual_host.upstream_port
+             if virtual_host.upstream_port is defined
+             else (virtual_host.upstream.split(':')[1]
+                   if virtual_host.upstream is defined and (virtual_host.upstream.split(':') | length > 1)
+                   else ('443' if virtual_host.proto | default('http') == 'https' else '80')) }}
+      when: vhost_needs_socat | bool
+
+    - name: Virtual-host | create socat container if external
+      community.docker.docker_container:
+        name: "{{ virtual_host.name }}"
+        image: "{{ reverse_proxy_socat_image }}"
+        restart_policy: "always"
+        exposed_ports:
+          - "{{ vhost_socat_port | string }}"
+        command: "-d -d tcp-listen:{{ vhost_socat_port }},fork,reuseaddr tcp-connect:{{ vhost_upstream_host }}:{{ vhost_upstream_port }}"
+        volumes: "{{ virtual_host.socat_mounts | default(omit) }}"
+        env:
+          VIRTUAL_HOST: "{{ virtual_host.name }}"
+          LETSENCRYPT_HOST: "{{ virtual_host.name if virtual_host.gen_certs is defined and virtual_host.gen_certs == True else omit }}"
+          VIRTUAL_PROTO: "{{ virtual_host.proto | default('http') }}"
+          VIRTUAL_PORT: "{{ vhost_socat_port | string }}"  # will be linked by nginx-proxy
+        state: started
+      when: vhost_needs_socat | bool
+      become: true
+
+    - name: Virtual-host | persist container metadata
+      ansible.builtin.copy:
+        content: >-
+          {{ {
+            'name': virtual_host.name,
+            'volumes': virtual_host.volumes | default([]),
+            'gen_certs': virtual_host.gen_certs | default(false) | bool,
+            'default_host': virtual_host.default_host | default(false) | bool,
+            'order': virtual_host.order | default(vhost_index | default(0)),
+            'upstream_ca_staged': vhost_upstream_ca_staged_name,
+            'upstream_ca_source': (virtual_host.proxy_ssl_trusted_certificate if (virtual_host.verify_upstream_tls | default(false) | bool) else '')
+          } | to_nice_json }}
+        dest: "{{ docker_shared_data_nginx_proxy_meta_path }}/{{ virtual_host.name }}.json"
+        owner: root
+        group: root
+        mode: '0644'
+      become: true
+      notify: Reload nginx-proxy

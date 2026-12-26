@@ -1,0 +1,98 @@
+#!/bin/bash
+# Renew every IPA-issued reverse-proxy certificate using its service keytab.
+# Descriptors are root-owned and contain no admin password or private key.
+set -euo pipefail
+
+LOG_FILE=/var/log/reverse-proxy-cert-renew.log
+exec >>"$LOG_FILE" 2>&1
+
+CERT_DIR={{ reverse_proxy_pki_path | quote }}
+RENEW_THRESHOLD_DAYS="${RENEW_THRESHOLD_DAYS:-{{ reverse_proxy_cert_renewal_threshold_days }}}"
+CCACHE_PATH="${KRB5CCNAME:-}"
+CCACHE_PATH="${CCACHE_PATH#FILE:}"
+if [[ -z "$CCACHE_PATH" ]]; then
+  CCACHE_PATH={{ reverse_proxy_renewal_state_dir | quote }}/ccache
+fi
+export KRB5CCNAME="FILE:$CCACHE_PATH"
+rm -f "$CCACHE_PATH"
+
+WORK_DIR="$(mktemp -d /tmp/reverse-proxy-cert-renew.XXXXXX)"
+trap 'rm -rf "$WORK_DIR" "$CCACHE_PATH"' EXIT
+
+log() { echo "[$(date -Is)] $*"; }
+
+rollback_proxy_pair() {
+  local prev_cert="$1" prev_key="$2" proxy_cert="$3" proxy_key="$4"
+  install -m 0644 -o root -g root "$prev_cert" "$proxy_cert" || true
+  install -m 0600 -o root -g root "$prev_key" "$proxy_key" || true
+}
+
+renew_certificate() {
+  local descriptor="$1"
+  local slug cert key keytab csr new_cert
+  local CA="" PRINCIPAL="" REALM="" PROFILE="" CERT="" KEY="" KEYTAB=""
+  local COMMON_NAME="" SAN_DNS="" EKU="" PROXY_CERT="" PROXY_KEY=""
+  # shellcheck disable=SC1090
+  source "$descriptor" || return 1
+  slug="$(basename "$descriptor" .conf)"
+  cert="$CERT"
+  key="$KEY"
+  keytab="$KEYTAB"
+
+  for file in "$cert" "$key" "$keytab"; do
+    if [[ ! -r "$file" ]]; then
+      log "ERROR: required file $file is missing or unreadable; run a converge"
+      return 1
+    fi
+  done
+
+  if openssl x509 -in "$cert" -noout -checkend $((RENEW_THRESHOLD_DAYS * 86400)); then
+    log "not eligible, skipping: $cert remains valid for more than ${RENEW_THRESHOLD_DAYS}d"
+    return 0
+  fi
+
+  log "eligible: $cert expires within ${RENEW_THRESHOLD_DAYS}d; requesting renewal"
+  # SHELL EXCEPTION: unattended Kerberos ticket acquisition has no native
+  # systemd equivalent. Pre-clearing per descriptor prevents cross-vhost ticket
+  # reuse if a subsequent kinit fails.
+  # This function is called in a conditional, so Bash does not apply errexit
+  # inside it. Check every credential/issuance/install step explicitly.
+  rm -f "$CCACHE_PATH"
+  kinit -kt "$keytab" "$PRINCIPAL@$REALM" || return 1
+
+  csr="$WORK_DIR/$slug.csr"
+  new_cert="$WORK_DIR/$slug.crt"
+  openssl req -new -key "$key" \
+    -subj "/CN=$COMMON_NAME" \
+    -addext "subjectAltName=DNS:$SAN_DNS" \
+    -addext "keyUsage=digitalSignature,keyEncipherment" \
+    -addext "extendedKeyUsage=$EKU" \
+    -out "$csr" || return 1
+  ipa cert-request --ca="$CA" --principal="$PRINCIPAL" \
+    --profile-id="$PROFILE" --certificate-out="$new_cert" --chain "$csr" || return 1
+
+  # Commit the proxy pair and reload before updating the local certificate. If
+  # validation or reload fails, restore the previous staged proxy pair so the
+  # on-disk mount stays aligned with the running NGINX process and the old
+  # local certificate remains eligible for retry on the next tick.
+  install -m 0644 -o root -g root "$new_cert" "$PROXY_CERT" || return 1
+  install -m 0600 -o root -g root "$key" "$PROXY_KEY" || return 1
+  if ! docker exec nginx-proxy nginx -t || ! docker exec nginx-proxy nginx -s reload; then
+    log "ERROR: nginx validation/reload failed for $slug; restoring previous staged certificate"
+    rollback_proxy_pair "$cert" "$key" "$PROXY_CERT" "$PROXY_KEY"
+    return 1
+  fi
+  install -m 0644 -o root -g root "$new_cert" "$cert" || return 1
+  log "renewed and reloaded: $cert and $PROXY_CERT"
+}
+
+status=0
+for descriptor in "$CERT_DIR"/*.conf; do
+  [[ -e "$descriptor" ]] || continue
+  if ! renew_certificate "$descriptor"; then
+    log "ERROR: renewal failed for $descriptor"
+    status=1
+  fi
+done
+
+exit "$status"
