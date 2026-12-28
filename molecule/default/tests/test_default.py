@@ -1,6 +1,9 @@
 """Role testing files using testinfra."""
 
 import json
+import os
+
+DOMAIN = os.environ.get("MOLECULE_DOMAIN", "proxy.test")
 
 
 def test_docker_is_installed(host):
@@ -27,9 +30,9 @@ def test_nginx_proxy_port_is_opened(host):
 
 def test_socat_container_for_group_ip_is_present(host):
     with host.sudo():
-        command = """
-            docker container inspect groupip.osgiliath.test | \
-            grep -c 'VIRTUAL_HOST=groupip.osgiliath.test'
+        command = f"""
+            docker container inspect groupip.{DOMAIN} | \
+            grep -c 'VIRTUAL_HOST=groupip.{DOMAIN}'
         """
         cmd = host.run(command)
     assert '1' in cmd.stdout
@@ -81,10 +84,13 @@ def test_location_template_defaults_and_overrides(host):
     vhosts_dir = "/usr/share/dockerdata/nginx/vhost.d"
     with host.sudo():
         streaming = host.file(
-            vhosts_dir + "/streaming.osgiliath.test_location"
+            vhosts_dir + f"/streaming.{DOMAIN}_location"
         ).content.decode()
         groupip = host.file(
-            vhosts_dir + "/groupip.osgiliath.test_location"
+            vhosts_dir + f"/groupip.{DOMAIN}_location"
+        ).content.decode()
+        buffered = host.file(
+            vhosts_dir + f"/buffered.{DOMAIN}_location"
         ).content.decode()
     assert "client_max_body_size 0;" in streaming
     assert "proxy_read_timeout 3600;" in streaming
@@ -94,6 +100,7 @@ def test_location_template_defaults_and_overrides(host):
     assert "Connection $proxy_connection;" in streaming
     assert "proxy_buffering         off;" in streaming
     assert "proxy_request_buffering off;" in streaming
+    assert "$connection_upgrade" not in streaming
     assert (
         "proxy_set_header Referer https://idm.internal.osgiliath.net;"
         in streaming
@@ -103,8 +110,44 @@ def test_location_template_defaults_and_overrides(host):
     assert "proxy_read_timeout 900;" in groupip
     assert "proxy_send_timeout 100;" in groupip
     assert "proxy_ssl_verify_depth" not in groupip
-    assert "proxy_buffering" not in groupip
+    assert "Upgrade $http_upgrade;" in groupip
+    assert "Connection $proxy_connection;" in groupip
+    assert "proxy_buffering         off;" in groupip
+    assert "proxy_request_buffering off;" in groupip
+    assert "$connection_upgrade" not in groupip
     assert "__omit_place_holder__" not in groupip
+    assert "Upgrade $http_upgrade;" not in buffered
+    assert "Connection $proxy_connection;" not in buffered
+    assert "proxy_buffering" not in buffered
+    assert "proxy_request_buffering" not in buffered
+    assert "$connection_upgrade" not in buffered
+
+
+def test_upstream_tls_verification_remains_opt_in(host):
+    name = f"groupip.{DOMAIN}"
+    vhosts_dir = "/usr/share/dockerdata/nginx/vhost.d"
+    with host.sudo():
+        location = host.file(
+            vhosts_dir + f"/{name}_location"
+        ).content.decode()
+        metadata = json.loads(
+            host.file(
+                "/usr/share/dockerdata/nginx/vhosts.meta.d/%s.json" % name
+            ).content.decode()
+        )
+    for directive in (
+        "proxy_ssl_verify",
+        "proxy_ssl_trusted_certificate",
+        "proxy_ssl_server_name",
+        "proxy_ssl_name",
+    ):
+        assert directive not in location
+    assert metadata["upstream_ca_staged"] == ""
+    assert metadata["upstream_ca_source"] == ""
+    assert "Upgrade $http_upgrade;" in location
+    assert "Connection $proxy_connection;" in location
+    assert "proxy_buffering         off;" in location
+    assert "proxy_request_buffering off;" in location
 
 
 def test_docker_interface_is_configured_in_firewalld(host):
@@ -124,10 +167,10 @@ def _inspect_container(host, name):
 
 def test_socat_containers_have_deterministic_internal_only_ports(host):
     for name in (
-        "groupip.osgiliath.test",
+        f"groupip.{DOMAIN}",
         "externalvm.osgiliath.net",
-        "streaming.osgiliath.test",
-        "auth.osgiliath.test",
+        f"streaming.{DOMAIN}",
+        f"auth.{DOMAIN}",
     ):
         container = _inspect_container(host, name)
         env = container["Config"]["Env"]
@@ -153,10 +196,10 @@ def test_second_converge_preserves_socat_container_ids(host):
         item["Name"].lstrip("/"): item["Id"] for item in snapshot
     }
     for name in (
-        "groupip.osgiliath.test",
+        f"groupip.{DOMAIN}",
         "externalvm.osgiliath.net",
-        "streaming.osgiliath.test",
-        "auth.osgiliath.test",
+        f"streaming.{DOMAIN}",
+        f"auth.{DOMAIN}",
     ):
         assert _inspect_container(host, name)["Id"] == expected_ids[name]
 
@@ -167,10 +210,10 @@ def test_earlier_vhost_invocation_state_is_preserved(host):
     assert "/mnt/groupip-fixture" in mount_destinations
     assert "/etc/ipa" in mount_destinations
     for name in (
-        "groupip.osgiliath.test",
+        f"groupip.{DOMAIN}",
         "externalvm.osgiliath.net",
-        "streaming.osgiliath.test",
-        "auth.osgiliath.test",
+        f"streaming.{DOMAIN}",
+        f"auth.{DOMAIN}",
     ):
         assert host.file(
             "/usr/share/dockerdata/nginx/vhosts.meta.d/%s.json" % name
@@ -181,7 +224,7 @@ def test_earlier_vhost_invocation_state_is_preserved(host):
 
 
 def test_absent_vhost_removes_persisted_state_and_container(host):
-    name = "removed.osgiliath.test"
+    name = f"removed.{DOMAIN}"
     assert not host.file(
         "/usr/share/dockerdata/nginx/vhosts.meta.d/%s.json" % name
     ).exists
@@ -200,18 +243,18 @@ def test_client_tls_ca_is_staged_and_rendered(host):
     vhosts_dir = "/usr/share/dockerdata/nginx/vhost.d"
     ca_path = (
         "/usr/share/dockerdata/nginx/pki/"
-        "streaming.osgiliath.test-client-ca.crt"
+        f"streaming.{DOMAIN}-client-ca.crt"
     )
     with host.sudo():
         streaming = host.file(
-            vhosts_dir + "/streaming.osgiliath.test"
+            vhosts_dir + f"/streaming.{DOMAIN}"
         ).content.decode()
         groupip = host.file(
-            vhosts_dir + "/groupip.osgiliath.test"
+            vhosts_dir + f"/groupip.{DOMAIN}"
         ).content.decode()
         ca_mode = host.run("stat -c '%%a' %s" % ca_path).stdout.strip()
     assert "ssl_client_certificate /etc/nginx/certs/" in streaming
-    assert "streaming.osgiliath.test-client-ca.crt;" in streaming
+    assert f"streaming.{DOMAIN}-client-ca.crt;" in streaming
     assert "ssl_verify_client optional;" in streaming
     assert "ssl_verify_depth 2;" in streaming
     assert "ssl_client_certificate" not in groupip
@@ -237,13 +280,13 @@ def _auth_request(host, extra_args=()):
             "--cacert",
             "/tmp/reverse-proxy-auth/pki/root.crt",
             "--resolve",
-            "auth.osgiliath.test:443:127.0.0.1",
+            f"auth.{DOMAIN}:443:127.0.0.1",
             "-o",
             response,
             "-w",
             "%{http_code}",
             *extra_args,
-            "https://auth.osgiliath.test/",
+            f"https://auth.{DOMAIN}/",
         ]
         result = host.run(shlex.join(command))
         body = host.run("cat %s" % response).stdout
@@ -263,13 +306,13 @@ def test_auth_maps_and_location_are_rendered(host):
     with host.sudo():
         maps = host.file(
             "/usr/share/dockerdata/nginx/conf.d/"
-            "10-auth-proxy-auth.osgiliath.test.conf"
+            f"10-auth-proxy-auth.{DOMAIN}.conf"
         ).content.decode()
         location = host.file(
-            "/usr/share/dockerdata/nginx/vhost.d/auth.osgiliath.test_location"
+            f"/usr/share/dockerdata/nginx/vhost.d/auth.{DOMAIN}_location"
         ).content.decode()
         server = host.file(
-            "/usr/share/dockerdata/nginx/vhost.d/auth.osgiliath.test"
+            f"/usr/share/dockerdata/nginx/vhost.d/auth.{DOMAIN}"
         ).content.decode()
     assert "map \"$ssl_client_verify:$ssl_client_i_dn\"" in maps
     assert "CN=kubeclusteradm" in maps
@@ -361,15 +404,15 @@ def test_auth_bearer_passthrough_strips_spoofed_remote_headers(host):
 def test_static_upstream_client_certificate_is_staged_and_rendered(host):
     cert = host.file(
         "/usr/share/dockerdata/nginx/pki/"
-        "auth.osgiliath.test-upstream-client.crt"
+        f"auth.{DOMAIN}-upstream-client.crt"
     )
     key = host.file(
         "/usr/share/dockerdata/nginx/pki/"
-        "auth.osgiliath.test-upstream-client.key"
+        f"auth.{DOMAIN}-upstream-client.key"
     )
     with host.sudo():
         location = host.file(
-            "/usr/share/dockerdata/nginx/vhost.d/auth.osgiliath.test_location"
+            f"/usr/share/dockerdata/nginx/vhost.d/auth.{DOMAIN}_location"
         ).content.decode()
         cert_mode = host.run("stat -c '%%a' %s" % cert.path).stdout.strip()
         key_mode = host.run("stat -c '%%a' %s" % key.path).stdout.strip()
@@ -379,11 +422,11 @@ def test_static_upstream_client_certificate_is_staged_and_rendered(host):
     assert key_mode == "600"
     assert (
         "proxy_ssl_certificate /etc/nginx/certs/"
-        "auth.osgiliath.test-upstream-client.crt;" in location
+        f"auth.{DOMAIN}-upstream-client.crt;" in location
     )
     assert (
         "proxy_ssl_certificate_key /etc/nginx/certs/"
-        "auth.osgiliath.test-upstream-client.key;" in location
+        f"auth.{DOMAIN}-upstream-client.key;" in location
     )
 
 

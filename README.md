@@ -58,9 +58,14 @@ virtual_hosts:
     verify_upstream_tls: True # enable upstream certificate verification for this vhost
     proxy_ssl_trusted_certificate: /etc/pki/ca-trust/source/anchors/ipa-ca.pem # CA bundle on the proxy host, staged into the nginx-proxy container at /etc/nginx/certs/<basename>
     upstream_hostname: cockpit.osgiliath.test # SNI + verification name; required for redirect vhosts (their PROXY_PASS targets a socat container IP)
+    proxy_streaming: false # optional: opt out of the default streaming behavior
 ```
 
-With `verify_upstream_tls` enabled the converge fails early if the vhost proto is not `https`, the trust bundle path does not exist on the proxy host, or a redirect vhost declares no `upstream_hostname`. When two vhosts trust different host CA bundles that share the same basename (for example `/etc/ipa/ca.crt` and `/etc/custom/ca.crt`), set `proxy_ssl_trusted_certificate_name` on one of them so their staged filenames under `/etc/nginx/certs/` stay distinct (vhosts sharing the exact same source path share the staged bundle automatically). For hostname-based upstreams `upstream_hostname` defaults to the host part of `upstream`. Set `proxy_streaming: true` on WebSocket/SPDY/watch API endpoints to forward `Upgrade`/`Connection` and disable proxy request/response buffering. Vhosts without these options keep today's behavior: no verification or streaming directives are rendered and nothing is staged.
+With `verify_upstream_tls` enabled the converge fails early if the vhost proto is not `https`, the trust bundle path does not exist on the proxy host, or a redirect vhost declares no `upstream_hostname`. When two vhosts trust different host CA bundles that share the same basename (for example `/etc/ipa/ca.crt` and `/etc/custom/ca.crt`), set `proxy_ssl_trusted_certificate_name` on one of them so their staged filenames under `/etc/nginx/certs/` stay distinct (vhosts sharing the exact same source path share the staged bundle automatically). For hostname-based upstreams `upstream_hostname` defaults to the host part of `upstream`.
+
+**Streaming is enabled by default** when `proxy_streaming` is omitted: the location renders `Upgrade $http_upgrade`, `Connection $proxy_connection`, `proxy_buffering off`, and `proxy_request_buffering off`. The example above explicitly sets `proxy_streaming: false`, so it renders none of those directives; omit the option or set it to `true` to enable streaming. Audit existing vhosts and set `proxy_streaming: false` on any that must retain the previous buffering behavior.
+
+Upstream TLS verification remains independently opt-in. Vhosts without `verify_upstream_tls` render no upstream verification directives and stage no upstream CA bundle, while retaining the default streaming behavior.
 
 Downstream client mTLS and authenticating-proxy identity translation
 --------------------------------------------------------------------

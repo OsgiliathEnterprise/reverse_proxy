@@ -21,7 +21,7 @@ proxy_read_timeout {{ virtual_host.proxy_read_timeout | default(900) }};
 proxy_set_header        X-Real-IP $remote_addr;
 proxy_set_header        X-Forwarded-For $proxy_add_x_forwarded_for;
 proxy_set_header        X-Forwarded-Proto $scheme;
-{% if virtual_host.proxy_streaming | default(false) | bool %}
+{% if virtual_host.proxy_streaming | default(true) | bool %}
 proxy_set_header        Upgrade $http_upgrade;
 proxy_set_header        Connection $proxy_connection;
 proxy_buffering         off;

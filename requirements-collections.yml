@@ -1,7 +1,12 @@
 ---
 collections:
-  - name: community.docker
-  - name: community.general
-  - name: community.crypto
-  - name: freeipa.ansible_freeipa
-  - name: ansible.utils
+  - name: git+https://github.com/ansible-collections/community.docker.git
+    version: 5.4.2
+  - name: git+https://github.com/ansible-collections/community.general.git
+    version: 14.1.0
+  - name: git+https://github.com/ansible-collections/community.crypto.git
+    version: 3.7.0
+  - name: git+https://github.com/OsgiliathEnterprise/ansible-freeipa.git
+    version: 1.18.0
+  - name: git+https://github.com/ansible-collections/ansible.utils.git
+    version: v6.1.1

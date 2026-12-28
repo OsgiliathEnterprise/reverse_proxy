@@ -2,6 +2,7 @@
 - name: Converge
   hosts: all
   vars:
+    company_domain: "{{ lookup('env', 'MOLECULE_DOMAIN') | default('proxy.test', true) }}"
     preferred_nic: "{{ molecule_preferred_nic | default('lo') }}"
     standalone_role: False
     firewalld_zones:
@@ -20,7 +21,7 @@
             family: ipv4
             from_port: 6755
             protocol: tcp
-            to_host: "proxy.osgiliath.test"
+            to_host: "proxy.{{ company_domain }}"
             to_port: 22
         enabled_services:
           - service: ssh
@@ -46,7 +47,7 @@
       # OpenSSL CLI creates the multi-CA test chain as one atomic fixture;
       # the marker makes subsequent converges no-ops.
       ansible.builtin.command:
-        cmd: /bin/bash /tmp/reverse-proxy-auth-generate.sh
+        cmd: /bin/bash /tmp/reverse-proxy-auth-generate.sh {{ company_domain }}
         creates: /tmp/reverse-proxy-auth/pki/.complete
       become: true
 
@@ -88,7 +89,7 @@
     - name: Stage authentication frontend certificate
       ansible.builtin.copy:
         src: /tmp/reverse-proxy-auth/pki/frontend.crt
-        dest: /usr/share/dockerdata/nginx/pki/auth.osgiliath.test.crt
+        dest: /usr/share/dockerdata/nginx/pki/auth.{{ company_domain }}.crt
         remote_src: true
         mode: '0644'
       become: true
@@ -96,7 +97,7 @@
     - name: Stage authentication frontend private key
       ansible.builtin.copy:
         src: /tmp/reverse-proxy-auth/pki/frontend.key
-        dest: /usr/share/dockerdata/nginx/pki/auth.osgiliath.test.key
+        dest: /usr/share/dockerdata/nginx/pki/auth.{{ company_domain }}.key
         remote_src: true
         mode: '0600'
       become: true
@@ -137,7 +138,8 @@
         name: tcharl.reverse_proxy
       vars:
         virtual_hosts:
-          - name: groupip.osgiliath.test
+          # Omit proxy_streaming and verify_upstream_tls to test both defaults.
+          - name: groupip.{{ company_domain }}
             redirect_on_group_machine_ip: "testingserver"
             # nic_name: "eth0"
             ports_binding:
@@ -151,7 +153,7 @@
         name: tcharl.reverse_proxy
       vars:
         virtual_hosts:
-          - name: removed.osgiliath.test
+          - name: removed.{{ company_domain }}
             upstream: "127.0.0.1:81"
             proto: http
             container: false
@@ -175,7 +177,7 @@
             upstream_hostname: idm.internal.osgiliath.net
             ports_binding:
               - "80:80"
-          - name: streaming.osgiliath.test
+          - name: streaming.{{ company_domain }}
             upstream: "idm.internal.osgiliath.net"
             proto: https
             container: false
@@ -189,7 +191,13 @@
             proxy_read_timeout: 3600
             proxy_send_timeout: 3600
             proxy_streaming: true
-          - name: auth.osgiliath.test
+          - name: buffered.{{ company_domain }}
+            upstream: "127.0.0.1:81"
+            proto: http
+            container: false
+            gen_certs: false
+            proxy_streaming: false
+          - name: auth.{{ company_domain }}
             upstream: "{{ auth_backend_address }}"
             proto: https
             container: false
@@ -201,7 +209,7 @@
             expected_client_issuer_cn: kubeclusteradm
             proxy_ssl_certificate: /tmp/reverse-proxy-auth/pki/valid-client.crt
             proxy_ssl_certificate_key: /tmp/reverse-proxy-auth/pki/valid-client.key
-          - name: removed.osgiliath.test
+          - name: removed.{{ company_domain }}
             state: absent
 
     - name: Record one-time removed-vhost fixture completion
@@ -225,7 +233,7 @@
           vars:
             docker_shared_data: /tmp/reverse-proxy-missing-ca
             virtual_hosts:
-              - name: missing-ca.osgiliath.test
+              - name: missing-ca.{{ company_domain }}
                 upstream: 127.0.0.1:81
                 proto: http
                 container: false
@@ -259,7 +267,7 @@
           vars:
             docker_shared_data: /tmp/reverse-proxy-missing-ca
             virtual_hosts:
-              - name: invalid-auth.osgiliath.test
+              - name: invalid-auth.{{ company_domain }}
                 upstream: 127.0.0.1:81
                 proto: http
                 container: false
@@ -288,13 +296,13 @@
           vars:
             docker_shared_data: /tmp/reverse-proxy-missing-ca
             virtual_hosts:
-              - name: ca-one.osgiliath.test
+              - name: ca-one.{{ company_domain }}
                 upstream: idm.internal.osgiliath.net
                 proto: https
                 container: false
                 verify_upstream_tls: true
                 proxy_ssl_trusted_certificate: /etc/pki/tls/certs/ca-bundle.crt
-              - name: ca-two.osgiliath.test
+              - name: ca-two.{{ company_domain }}
                 upstream: idm.internal.osgiliath.net
                 proto: https
                 container: false
@@ -317,7 +325,7 @@
       when: not reverse_proxy_socat_snapshot.stat.exists
       block:
         - name: Inspect socat containers
-          ansible.builtin.command: docker inspect groupip.osgiliath.test externalvm.osgiliath.net streaming.osgiliath.test auth.osgiliath.test
+          ansible.builtin.command: docker inspect groupip.{{ company_domain }} externalvm.osgiliath.net streaming.{{ company_domain }} auth.{{ company_domain }}
           register: reverse_proxy_socat_inspect
           changed_when: false
           become: true

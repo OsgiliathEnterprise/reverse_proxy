@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
+domain="${1:-proxy.test}"
+
 base=/tmp/reverse-proxy-auth
 pki="$base/pki"
 mkdir -p "$pki" "$base/backend"
@@ -53,11 +55,11 @@ make_ca wrong-ca sibling-ca 1002
 make_leaf valid-client '/O=system:masters/CN=kubeclusteradm' expected-ca 1003
 make_leaf valid-client-rdn-first '/CN=kubeclusteradm/O=system:masters' expected-ca 1004
 make_leaf wrong-client '/CN=wrong/O=system:masters' wrong-ca 1005
-make_leaf frontend '/CN=auth.osgiliath.test' root 1006
+make_leaf frontend '/CN=auth.${domain}' root 1006
 make_leaf backend '/CN=auth-backend' root 1007
 
-cat > frontend.ext <<'EOF'
-subjectAltName=DNS:auth.osgiliath.test
+cat > frontend.ext <<EOF
+subjectAltName=DNS:auth.${domain}
 EOF
 cat > backend.ext <<'EOF'
 subjectAltName=DNS:auth-backend
