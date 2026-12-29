@@ -1,0 +1,12 @@
+CA={{ ipa_cert.ca | quote }}
+PRINCIPAL={{ ipa_cert.principal | quote }}
+REALM={{ reverse_proxy_idm_domain | upper | quote }}
+PROFILE={{ ipa_cert.profile_id | quote }}
+CERT={{ ipa_cert_local_cert | quote }}
+KEY={{ ipa_cert_local_key | quote }}
+KEYTAB={{ ipa_cert_local_keytab | quote }}
+COMMON_NAME={{ ipa_cert.common_name | quote }}
+SAN_DNS={{ ipa_cert.san_dns | quote }}
+EKU={{ ipa_cert.eku | quote }}
+PROXY_CERT={{ ipa_cert_proxy_cert | quote }}
+PROXY_KEY={{ ipa_cert_proxy_key | quote }}

@@ -8,10 +8,28 @@ reverse_proxy_firewall_zone: docker
 docker_shared_data: /usr/share/dockerdata
 docker_shared_data_nginx_proxy_path: "{{ docker_shared_data }}/nginx"
 docker_shared_data_nginx_proxy_certs_path: "{{ docker_shared_data_nginx_proxy_path }}/pki"
+docker_shared_data_nginx_proxy_confd_path: "{{ docker_shared_data_nginx_proxy_path }}/conf.d"
+docker_shared_data_nginx_proxy_template_path: "{{ docker_shared_data_nginx_proxy_path }}/docker-gen"
+docker_shared_data_nginx_proxy_meta_path: "{{ docker_shared_data_nginx_proxy_path }}/vhosts.meta.d"
 docker_shared_data_letsencrypt_path: "{{ docker_shared_data_nginx_proxy_path }}/letsencrypt"
 docker_shared_data_nginx_proxy_auth_path: "{{ docker_shared_data_nginx_proxy_path }}/auth"
 docker_shared_data_nginx_proxy_vhosts_path: "{{ docker_shared_data_nginx_proxy_path }}/vhost.d"
 docker_shared_data_nginx_proxy_html_path: "{{ docker_shared_data_nginx_proxy_path }}/html"
+docker_shared_data_nginx_proxy_log_path: "{{ docker_shared_data_nginx_proxy_path }}/logs"
 ansible_containerization_docker_network_interface: docker0
+reverse_proxy_resolvers: "8.8.8.8"
+reverse_proxy_idm_group: ipaservers
+reverse_proxy_cert_renewal_threshold_days: 14
+reverse_proxy_pki_path: /etc/reverse-proxy/pki
+reverse_proxy_renewal_state_dir: /var/lib/reverse-proxy-cert-renew
+reverse_proxy_idm_domain: "{{ company_domain | default('osgiliath.test') }}"
+reverse_proxy_ipa_ca_name: ipa
+reverse_proxy_ipa_default_ca_issuer_cn: Certificate Authority
+reverse_proxy_ipa_certificate_profile: caIPAserviceCert
+reverse_proxy_ipa_admin_password: "{{ company_realm_password | default('') }}"
 letsencrypt_default_email: toto@dummymail.com
 standalone_role: True
+reverse_proxy_nginx_image: "openresty/openresty@sha256:761047d688bb91fe4eb42c42a05c794c54f274ee769ad54802b2c06247e8c38c"
+reverse_proxy_docker_gen_image: "nginxproxy/docker-gen@sha256:425293075e60038cbfc4a0e9d12e6db56c19b35d314da9961cf94b98d6e8ca8f"
+reverse_proxy_socat_image: "alpine/socat"
+reverse_proxy_acme_companion_image: "nginxproxy/acme-companion"

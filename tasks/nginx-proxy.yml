@@ -1,5 +1,8 @@
 ---
 
+- name: Nginx-proxy | validate all virtual host contracts before any writes
+  ansible.builtin.include_tasks: preflight.yml
+
 - name: Nginx-proxy | add interface to public firewall zone {{ reverse_proxy_firewall_zone }}
   ansible.builtin.include_role:
     name: tcharl.ansible_routing
@@ -16,14 +19,50 @@
   ansible.builtin.file:
     state: directory
     dest: '{{ item }}'
-    mode: "0753"
+    mode: "0755"
   become: true
   with_items:
     - "{{ docker_shared_data_nginx_proxy_path }}"
     - "{{ docker_shared_data_nginx_proxy_certs_path }}"
+    - "{{ docker_shared_data_nginx_proxy_confd_path }}"
+    - "{{ docker_shared_data_nginx_proxy_template_path }}"
+    - "{{ docker_shared_data_nginx_proxy_meta_path }}"
+    - "{{ docker_shared_data_nginx_proxy_auth_path }}"
     - "{{ docker_shared_data_nginx_proxy_vhosts_path }}"
     - "{{ docker_shared_data_nginx_proxy_html_path }}"
+    - "{{ docker_shared_data_nginx_proxy_log_path }}"
     - "{{ docker_shared_data_letsencrypt_path }}"
+
+- name: Nginx-proxy | install early NGINX hash configuration
+  ansible.builtin.copy:
+    src: hash.conf
+    dest: "{{ docker_shared_data_nginx_proxy_confd_path }}/00-hash.conf"
+    owner: root
+    group: root
+    mode: '0644'
+  become: true
+  notify: Reload nginx-proxy
+
+- name: Nginx-proxy | stage upstream docker-gen template
+  ansible.builtin.copy:
+    src: nginx.tmpl
+    dest: "{{ docker_shared_data_nginx_proxy_template_path }}/nginx.tmpl"
+    owner: root
+    group: root
+    mode: '0644'
+  become: true
+  notify: Reload nginx-proxy
+
+- name: Nginx-proxy | configure virtualhost
+  ansible.builtin.include_tasks: virtual-host.yml
+  loop: "{{ virtual_hosts }}"
+  loop_control:
+    label: "{{ virtual_host.name }}"
+    loop_var: virtual_host
+    index_var: vhost_index
+
+- name: Nginx-proxy | load persisted virtual host facts
+  ansible.builtin.include_tasks: facts.yml
 
 - name: Nginx-proxy | create default index.html
   ansible.builtin.copy:
@@ -42,49 +81,88 @@
     group: root
     mode: '0644'
   become: true
-
-- name: Nginx-proxy | configure virtualhost
-  ansible.builtin.include_tasks: virtual-host.yml
-  loop: "{{ virtual_hosts }}"
-  loop_control:
-    label: "{{ virtual_host.name }}"
-    loop_var: virtual_host
+  notify: Reload nginx-proxy
 
 - name: Nginx-proxy | debug volumes to mount
   ansible.builtin.debug:
-    msg: "{{ [virtual_hosts | selectattr('volumes', 'defined') | map(attribute='volumes') | list | default([]), '/var/run/docker.sock:/tmp/docker.sock:ro', docker_shared_data_nginx_proxy_certs_path + ':/etc/nginx/certs', docker_shared_data_nginx_proxy_vhosts_path + ':/etc/nginx/vhost.d', docker_shared_data_nginx_proxy_html_path + ':/usr/share/nginx/html'] | flatten | unique }}"
+    msg: "{{ nginx_proxy_volumes }}"
     verbosity: 2
 
 - name: Nginx-proxy | debug dhparams
   ansible.builtin.debug:
-    msg: "{{ 'true' if virtual_hosts | selectattr('gen_certs', 'defined') | selectattr('gen_certs', 'equalto', True) | list | length != 0 else 'false' }}"
+    msg: "{{ nginx_proxy_dhparam_generation }}"
     verbosity: 2
 
 - name: Nginx-proxy | debug default host
   ansible.builtin.debug:
-    msg: "{{ virtual_hosts | selectattr('default_host', 'defined') | selectattr('default_host', 'equalto', True) | selectattr('name', 'defined') | map(attribute='name') | first | default('Not found') }}"
+    msg: "{{ nginx_proxy_default_host | default('Not found') }}"
     verbosity: 2
+
+- name: Nginx-proxy | ensure pinned proxy image is available
+  community.docker.docker_image_pull:
+    name: "{{ reverse_proxy_nginx_image }}"
+    pull: not_present
+  become: true
+
+- name: Nginx-proxy | ensure pinned docker-gen image is available
+  community.docker.docker_image_pull:
+    name: "{{ reverse_proxy_docker_gen_image }}"
+    pull: not_present
+  become: true
 
 - name: Nginx-proxy | start proxy
   community.docker.docker_container:
     name: nginx-proxy
-    image: nginxproxy/nginx-proxy
+    image: "{{ reverse_proxy_nginx_image }}"
+    pull: never
     restart_policy: "always"
     published_ports: # "{{ virtual_hosts | selectattr('ports_binding', 'defined') | map(attribute='ports_binding') | default(['80:80', '443:443']) | flatten | unique }}" # TODO 80 only if gencerts
       - '80:80'
       - '443:443'
-    volumes: "{{ [virtual_hosts | selectattr('volumes', 'defined') | map(attribute='volumes') | list | default([]), '/var/run/docker.sock:/tmp/docker.sock:ro', docker_shared_data_nginx_proxy_certs_path + ':/etc/nginx/certs', docker_shared_data_nginx_proxy_vhosts_path + ':/etc/nginx/vhost.d', docker_shared_data_nginx_proxy_html_path + ':/usr/share/nginx/html'] | flatten | unique }}"
+    volumes: "{{ nginx_proxy_volumes }}"
+    labels:
+      com.github.nginx-proxy.nginx-proxy.nginx: "true"
+    comparisons:
+      volumes: strict
+      env: strict
+      labels: strict
     state: started
     env:
-      RESOLVERS: "8.8.8.8"
-      DHPARAM_GENERATION: "{{ 'true' if virtual_hosts | selectattr('gen_certs', 'defined') | selectattr('gen_certs', 'equalto', True) | list | length != 0 else 'false' }}"
-      DEFAULT_HOST: "{{ virtual_hosts | selectattr('default_host', 'defined') | selectattr('default_host', 'equalto', True) | selectattr('name', 'defined') | map(attribute='name') | first | default(omit) }}"
+      RESOLVERS: "{{ reverse_proxy_resolvers }}"
+      DHPARAM_GENERATION: "{{ nginx_proxy_dhparam_generation }}"
+      DEFAULT_HOST: "{{ nginx_proxy_default_host if nginx_proxy_default_host | length > 0 else omit }}"
+  become: true
+
+- name: Nginx-proxy | start docker-gen sidecar
+  community.docker.docker_container:
+    name: nginx-proxy-docker-gen
+    image: "{{ reverse_proxy_docker_gen_image }}"
+    pull: never
+    restart_policy: "always"
+    command: >-
+      -watch -wait 100ms:500ms
+      -event-filter event=connect -event-filter event=disconnect
+      -notify-sighup nginx-proxy
+      /etc/docker-gen/templates/nginx.tmpl /etc/nginx/conf.d/default.conf
+    volumes: "{{ nginx_proxy_docker_gen_volumes }}"
+    labels:
+      com.github.nginx-proxy.docker-gen: "true"
+    comparisons:
+      volumes: strict
+      env: strict
+      labels: strict
+    state: started
+    env:
+      DOCKER_HOST: unix:///tmp/docker.sock
+      RESOLVERS: "{{ reverse_proxy_resolvers }}"
+      DHPARAM_GENERATION: "{{ nginx_proxy_dhparam_generation }}"
+      DEFAULT_HOST: "{{ nginx_proxy_default_host if nginx_proxy_default_host | length > 0 else omit }}"
   become: true
 
 - name: Nginx-proxy | letsencrypt-companion
   community.docker.docker_container:
     name: letsencrypt-companion
-    image: nginxproxy/acme-companion
+    image: "{{ reverse_proxy_acme_companion_image }}"
     restart_policy: "always"
     volumes:
       - "/var/run/docker.sock:/var/run/docker.sock:ro"
@@ -93,6 +171,8 @@
       - nginx-proxy
     env:
       DEFAULT_EMAIL: "{{ letsencrypt_default_email | default(omit) }}"
+      NGINX_PROXY_CONTAINER: nginx-proxy
+      NGINX_DOCKER_GEN_CONTAINER: nginx-proxy-docker-gen
     state: started
-  when: virtual_hosts  | selectattr('gen_certs', 'defined') | selectattr('gen_certs', 'equalto', True) | list | length != 0
+  when: nginx_proxy_dhparam_generation == 'true'
   become: true

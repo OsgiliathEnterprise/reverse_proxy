@@ -1,0 +1,28 @@
+---
+
+- name: Check nginx-proxy container state
+  community.docker.docker_container_info:
+    name: nginx-proxy
+  register: reverse_proxy_nginx_proxy_info
+  changed_when: false
+  become: true
+  listen: Reload nginx-proxy
+
+- name: Validate nginx-proxy configuration
+  ansible.builtin.command: docker exec nginx-proxy nginx -t
+  when:
+    - reverse_proxy_nginx_proxy_info.exists
+    - reverse_proxy_nginx_proxy_info.container.State.Running | bool
+  changed_when: false
+  become: true
+  listen: Reload nginx-proxy
+
+- name: Reload nginx-proxy configuration
+  # Handlers run only after a managed configuration or certificate change.
+  ansible.builtin.command: docker exec nginx-proxy nginx -s reload
+  when:
+    - reverse_proxy_nginx_proxy_info.exists
+    - reverse_proxy_nginx_proxy_info.container.State.Running | bool
+  changed_when: true
+  become: true
+  listen: Reload nginx-proxy

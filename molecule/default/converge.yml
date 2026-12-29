@@ -2,7 +2,9 @@
 - name: Converge
   hosts: all
   vars:
-    preferred_nic: "lo"
+    company_domain: "{{ lookup('env', 'MOLECULE_DOMAIN') | default('proxy.test', true) }}"
+    long_auth_name: "auth-with-a-very-long-virtual-host-name.{{ company_domain }}"
+    preferred_nic: "{{ molecule_preferred_nic | default('lo') }}"
     standalone_role: False
     firewalld_zones:
       - name: public
@@ -20,31 +22,357 @@
             family: ipv4
             from_port: 6755
             protocol: tcp
-            to_host: "proxy.osgiliath.test"
+            to_host: "proxy.{{ company_domain }}"
             to_port: 22
         enabled_services:
           - service: ssh
         enabled_ports:
           - port: 6753
             protocol: tcp
-    virtual_hosts:
-      - name: groupip.osgiliath.test
-        redirect_on_group_machine_ip: "testingserver"
-        # nic_name: "eth0"
-        ports_binding:
-          - "80:80" # mandatory for letsencrypt
-#          - "443:443"
-      - name: externalvm.osgiliath.net
-        upstream: "idm.internal.osgiliath.net"
-        referer_suffix: "/ipa/ui"
-        proto: https
-        container: False
-        gen_certs: False
+  tasks:
+    - name: Create authentication fixture directory
+      ansible.builtin.file:
+        path: /tmp/reverse-proxy-auth
+        state: directory
+        mode: '0755'
+      become: true
+
+    - name: Install authentication PKI generator
+      ansible.builtin.copy:
+        src: generate-auth-pki.sh
+        dest: /tmp/reverse-proxy-auth-generate.sh
+        mode: '0700'
+      become: true
+
+    - name: Generate authentication test PKI
+      # OpenSSL CLI creates the multi-CA test chain as one atomic fixture;
+      # the marker makes subsequent converges no-ops.
+      ansible.builtin.command:
+        cmd: /bin/bash /tmp/reverse-proxy-auth-generate.sh {{ company_domain }}
+        creates: /tmp/reverse-proxy-auth/pki/.complete
+      become: true
+
+    - name: Check one-time removed-vhost fixture marker
+      ansible.builtin.stat:
+        path: /tmp/reverse-proxy-removed-vhost-fixture-complete
+      register: reverse_proxy_removed_vhost_fixture
+
+    - name: Install mock backend configuration
+      ansible.builtin.copy:
+        src: auth-backend.conf
+        dest: /tmp/reverse-proxy-auth/backend/nginx.conf
+        mode: '0644'
+      become: true
+
+    - name: Stage mock backend certificate
+      ansible.builtin.copy:
+        src: /tmp/reverse-proxy-auth/pki/backend.crt
+        dest: /tmp/reverse-proxy-auth/backend/server.crt
+        remote_src: true
+        mode: '0644'
+      become: true
+
+    - name: Stage mock backend private key
+      ansible.builtin.copy:
+        src: /tmp/reverse-proxy-auth/pki/backend.key
+        dest: /tmp/reverse-proxy-auth/backend/server.key
+        remote_src: true
+        mode: '0600'
+      become: true
+
+    - name: Create authentication frontend certificate directory
+      ansible.builtin.file:
+        path: /usr/share/dockerdata/nginx/pki
+        state: directory
+        mode: '0755'
+      become: true
+
+    - name: Stage authentication frontend certificate
+      ansible.builtin.copy:
+        src: /tmp/reverse-proxy-auth/pki/frontend.crt
+        dest: /usr/share/dockerdata/nginx/pki/auth.{{ company_domain }}.crt
+        remote_src: true
+        mode: '0644'
+      become: true
+
+    - name: Stage authentication frontend private key
+      ansible.builtin.copy:
+        src: /tmp/reverse-proxy-auth/pki/frontend.key
+        dest: /usr/share/dockerdata/nginx/pki/auth.{{ company_domain }}.key
+        remote_src: true
+        mode: '0600'
+      become: true
+
+    - name: Stage global client CA fixture
+      ansible.builtin.copy:
+        src: /tmp/reverse-proxy-auth/pki/root.crt
+        dest: /usr/share/dockerdata/nginx/pki/ca.crt
+        remote_src: true
+        mode: '0644'
+      become: true
+
+    - name: Stage long authentication frontend certificate
+      ansible.builtin.copy:
+        src: /tmp/reverse-proxy-auth/pki/frontend.crt
+        dest: /usr/share/dockerdata/nginx/pki/{{ long_auth_name }}.crt
+        remote_src: true
+        mode: '0644'
+      become: true
+
+    - name: Stage long authentication frontend private key
+      ansible.builtin.copy:
+        src: /tmp/reverse-proxy-auth/pki/frontend.key
+        dest: /usr/share/dockerdata/nginx/pki/{{ long_auth_name }}.key
+        remote_src: true
+        mode: '0600'
+      become: true
+
+    - name: Start mock HTTPS backend
+      community.docker.docker_container:
+        name: auth-backend
+        image: nginx:1.27-alpine
+        restart_policy: always
+        exposed_ports:
+          - '443'
         volumes:
-          - "/etc/ipa:/etc/ipa:ro"
-        additional_nginx_headers:
-          - "proxy_ssl_trusted_certificate /etc/ipa/ca.crt"
-        ports_binding:
-          - "80:80"
-  roles:
-    - role: tcharl.reverse_proxy
+          - /tmp/reverse-proxy-auth/backend/nginx.conf:/etc/nginx/nginx.conf:ro
+          - /tmp/reverse-proxy-auth/backend/server.crt:/etc/nginx/certs/server.crt:ro
+          - /tmp/reverse-proxy-auth/backend/server.key:/etc/nginx/certs/server.key:ro
+        comparisons:
+          volumes: strict
+        state: started
+      become: true
+
+    - name: Read mock backend address
+      ansible.builtin.command:
+        argv:
+          - docker
+          - inspect
+          - auth-backend
+      register: auth_backend_inspect
+      changed_when: false
+      become: true
+
+    - name: Set mock backend upstream address
+      ansible.builtin.set_fact:
+        auth_backend_address: >-
+          {{ (auth_backend_inspect.stdout | from_json)[0].NetworkSettings.Networks.bridge.IPAddress }}:443
+
+    - name: Converge first vhost invocation
+      ansible.builtin.include_role:
+        name: tcharl.reverse_proxy
+      vars:
+        virtual_hosts:
+          # Omit proxy_streaming and verify_upstream_tls to test both defaults.
+          - name: groupip.{{ company_domain }}
+            redirect_on_group_machine_ip: "testingserver"
+            # nic_name: "eth0"
+            ports_binding:
+              - "80:80" # mandatory for letsencrypt
+#            - "443:443"
+            volumes:
+              - "/etc/hosts:/mnt/groupip-fixture:ro"
+
+    - name: Seed removed vhost for one-time removal test
+      ansible.builtin.include_role:
+        name: tcharl.reverse_proxy
+      vars:
+        virtual_hosts:
+          - name: removed.{{ company_domain }}
+            upstream: "127.0.0.1:81"
+            proto: http
+            container: false
+      when: not reverse_proxy_removed_vhost_fixture.stat.exists
+
+    - name: Converge second vhost invocation
+      ansible.builtin.include_role:
+        name: tcharl.reverse_proxy
+      vars:
+        virtual_hosts:
+          - name: externalvm.osgiliath.net
+            upstream: "idm.internal.osgiliath.net"
+            referer_suffix: "/ipa/ui"
+            proto: https
+            container: False
+            gen_certs: False
+            volumes:
+              - "/etc/ipa:/etc/ipa:ro"
+            verify_upstream_tls: true
+            proxy_ssl_trusted_certificate: /etc/pki/tls/certs/ca-bundle.crt
+            upstream_hostname: idm.internal.osgiliath.net
+            additional_nginx_headers:
+              - "proxy_buffering off"
+              - 'proxy_set_header Connection "upgrade"'
+            ports_binding:
+              - "80:80"
+          - name: streaming.{{ company_domain }}
+            upstream: "idm.internal.osgiliath.net"
+            proto: https
+            container: false
+            verify_upstream_tls: true
+            proxy_ssl_trusted_certificate: /etc/pki/tls/certs/ca-bundle.crt
+            upstream_hostname: idm.internal.osgiliath.net
+            proxy_ssl_verify_depth: 3
+            verify_client_tls: true
+            ssl_client_certificate: /etc/pki/tls/certs/ca-bundle.crt
+            client_max_body_size: 0
+            proxy_read_timeout: 3600
+            proxy_send_timeout: 3600
+            proxy_streaming: true
+          - name: buffered.{{ company_domain }}
+            upstream: "127.0.0.1:81"
+            proto: http
+            container: false
+            gen_certs: false
+            proxy_streaming: false
+          - name: auth.{{ company_domain }}
+            upstream: "{{ auth_backend_address }}"
+            proto: https
+            container: false
+            gen_certs: False
+            verify_client_tls: true
+            ssl_client_certificate: /tmp/reverse-proxy-auth/pki/root.crt
+            ssl_verify_depth: 2
+            authenticating_proxy_headers: true
+            expected_client_issuer_cn: kubeclusteradm
+            proxy_ssl_certificate: /tmp/reverse-proxy-auth/pki/valid-client.crt
+            proxy_ssl_certificate_key: /tmp/reverse-proxy-auth/pki/valid-client.key
+          - name: "{{ long_auth_name }}"
+            upstream: "{{ auth_backend_address }}"
+            proto: https
+            container: false
+            gen_certs: False
+            verify_client_tls: true
+            ssl_client_certificate: /tmp/reverse-proxy-auth/pki/root.crt
+            ssl_verify_depth: 2
+            authenticating_proxy_headers: true
+            expected_client_issuer_cn: kubeclusteradm
+            proxy_ssl_certificate: /tmp/reverse-proxy-auth/pki/valid-client.crt
+            proxy_ssl_certificate_key: /tmp/reverse-proxy-auth/pki/valid-client.key
+          - name: removed.{{ company_domain }}
+            state: absent
+
+    - name: Record one-time removed-vhost fixture completion
+      ansible.builtin.copy:
+        content: "completed\n"
+        dest: /tmp/reverse-proxy-removed-vhost-fixture-complete
+        mode: '0644'
+      become: true
+
+    - name: Reset missing client CA fixture
+      ansible.builtin.file:
+        path: /tmp/reverse-proxy-missing-ca
+        state: absent
+      become: true
+
+    - name: Verify missing client CA fails closed
+      block:
+        - name: Attempt vhost with missing client CA
+          ansible.builtin.include_role:
+            name: tcharl.reverse_proxy
+          vars:
+            docker_shared_data: /tmp/reverse-proxy-missing-ca
+            virtual_hosts:
+              - name: missing-ca.{{ company_domain }}
+                upstream: 127.0.0.1:81
+                proto: http
+                container: false
+                verify_client_tls: true
+                ssl_client_certificate: /tmp/reverse-proxy-missing-client-ca.crt
+        - name: Fail if missing client CA is accepted
+          ansible.builtin.fail:
+            msg: Missing client CA was accepted
+      rescue:
+        - name: Assert missing CA path is named
+          ansible.builtin.assert:
+            that: "'/tmp/reverse-proxy-missing-client-ca.crt' in (ansible_failed_result | string)"
+
+    - name: Check files written by rejected vhost
+      ansible.builtin.find:
+        paths: /tmp/reverse-proxy-missing-ca/nginx
+        recurse: true
+        file_type: file
+      register: missing_ca_written_files
+      become: true
+
+    - name: Assert rejected vhost wrote no configuration
+      ansible.builtin.assert:
+        that: missing_ca_written_files.files | length == 0
+
+    - name: Verify authenticating_proxy_headers without verify_client_tls fails closed
+      block:
+        - name: Attempt authenticating proxy vhost without verify_client_tls
+          ansible.builtin.include_role:
+            name: tcharl.reverse_proxy
+          vars:
+            docker_shared_data: /tmp/reverse-proxy-missing-ca
+            virtual_hosts:
+              - name: invalid-auth.{{ company_domain }}
+                upstream: 127.0.0.1:81
+                proto: http
+                container: false
+                authenticating_proxy_headers: true
+        - name: Fail if authenticating proxy without client TLS is accepted
+          ansible.builtin.fail:
+            msg: authenticating_proxy_headers without verify_client_tls was accepted
+      rescue:
+        - name: Assert verify_client_tls prerequisite is reported
+          ansible.builtin.assert:
+            that: "'verify_client_tls' in (ansible_failed_result | string)"
+
+    - name: Verify colliding upstream CA basenames from distinct paths fail closed
+      block:
+        - name: Copy second CA fixture with colliding ca-bundle.crt basename
+          ansible.builtin.copy:
+            src: /tmp/reverse-proxy-auth/pki/root.crt
+            dest: /tmp/reverse-proxy-auth/ca-bundle.crt
+            remote_src: true
+            mode: '0644'
+          become: true
+
+        - name: Attempt two vhosts staging distinct files as ca-bundle.crt
+          ansible.builtin.include_role:
+            name: tcharl.reverse_proxy
+          vars:
+            docker_shared_data: /tmp/reverse-proxy-missing-ca
+            virtual_hosts:
+              - name: ca-one.{{ company_domain }}
+                upstream: idm.internal.osgiliath.net
+                proto: https
+                container: false
+                verify_upstream_tls: true
+                proxy_ssl_trusted_certificate: /etc/pki/tls/certs/ca-bundle.crt
+              - name: ca-two.{{ company_domain }}
+                upstream: idm.internal.osgiliath.net
+                proto: https
+                container: false
+                verify_upstream_tls: true
+                proxy_ssl_trusted_certificate: /tmp/reverse-proxy-auth/ca-bundle.crt
+        - name: Fail if colliding upstream CA basenames are accepted
+          ansible.builtin.fail:
+            msg: Colliding upstream CA basenames were accepted
+      rescue:
+        - name: Assert proxy_ssl_trusted_certificate_name hint is reported
+          ansible.builtin.assert:
+            that: "'proxy_ssl_trusted_certificate_name' in (ansible_failed_result | string)"
+  post_tasks:
+    - name: Check for an existing socat ID snapshot
+      ansible.builtin.stat:
+        path: /tmp/reverse-proxy-socat-ids.json
+      register: reverse_proxy_socat_snapshot
+
+    - name: Snapshot socat container IDs after the first converge
+      when: not reverse_proxy_socat_snapshot.stat.exists
+      block:
+        - name: Inspect socat containers
+          ansible.builtin.command: docker inspect groupip.{{ company_domain }} externalvm.osgiliath.net streaming.{{ company_domain }} auth.{{ company_domain }}
+          register: reverse_proxy_socat_inspect
+          changed_when: false
+          become: true
+
+        - name: Save socat container IDs
+          ansible.builtin.copy:
+            content: "{{ reverse_proxy_socat_inspect.stdout | from_json | to_nice_json }}"
+            dest: /tmp/reverse-proxy-socat-ids.json
+            mode: '0644'
+          become: true

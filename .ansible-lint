@@ -3,6 +3,7 @@ exclude_paths:
  - .github/
  - .poetry/
  - .tox/
+ - .venv/
  - tests
  - meta/
  - molecule/

@@ -1,0 +1,401 @@
+---
+- name: IPA certificate | create local PKI directory
+  ansible.builtin.file:
+    path: "{{ reverse_proxy_pki_path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  become: true
+
+- name: IPA certificate | stat enrolled certificate
+  ansible.builtin.stat:
+    path: "{{ ipa_cert_local_cert }}"
+  register: ipa_cert_stat
+  become: true
+
+- name: IPA certificate | stat enrolled private key
+  ansible.builtin.stat:
+    path: "{{ ipa_cert_local_key }}"
+  register: ipa_key_stat
+  become: true
+
+- name: IPA certificate | stat service keytab
+  ansible.builtin.stat:
+    path: "{{ ipa_cert_local_keytab }}"
+  register: ipa_keytab_stat
+  become: true
+
+- name: IPA certificate | create root-only scratch ticket directory for keytab probe
+  ansible.builtin.file:
+    path: /run/krb5cc
+    state: directory
+    owner: root
+    group: root
+    mode: '0700'
+  become: true
+  when: ipa_keytab_stat.stat.exists
+
+- name: IPA certificate | probe existing service keytab
+  when: ipa_keytab_stat.stat.exists
+  block:
+    - name: IPA certificate | pre-clear keytab probe ticket
+      ansible.builtin.file:
+        path: "{{ ipa_cert_ccache }}"
+        state: absent
+      become: true
+      changed_when: false
+
+    - name: IPA certificate | acquire ticket from existing keytab
+      community.general.krb_ticket:
+        keytab: true
+        keytab_path: "{{ ipa_cert_local_keytab }}"
+        principal: "{{ ipa_cert_principal_full }}"
+        cache_name: "{{ ipa_cert_ccache }}"
+      become: true
+      no_log: "{{ secure_logs | default(true) }}"
+      changed_when: false
+
+    - name: IPA certificate | record usable keytab
+      ansible.builtin.set_fact:
+        ipa_keytab_usable: true
+  rescue:
+    - name: IPA certificate | record unusable keytab
+      ansible.builtin.set_fact:
+        ipa_keytab_usable: false
+  always:
+    - name: IPA certificate | remove keytab probe ticket
+      ansible.builtin.file:
+        path: "{{ ipa_cert_ccache }}"
+        state: absent
+      become: true
+      changed_when: false
+
+- name: IPA certificate | inspect enrolled certificate
+  community.crypto.x509_certificate_info:
+    path: "{{ ipa_cert_local_cert }}"
+    valid_at:
+      renewal_threshold: "+{{ reverse_proxy_cert_renewal_threshold_days }}d"
+  register: ipa_cert_info
+  become: true
+  when: ipa_cert_stat.stat.exists
+
+- name: IPA certificate | read enrolled certificate PEM to verify chain completeness
+  ansible.builtin.slurp:
+    src: "{{ ipa_cert_local_cert }}"
+  register: ipa_cert_pem
+  become: true
+  when: ipa_cert_stat.stat.exists
+
+- name: IPA certificate | decide enrollment and keytab needs
+  # Compare the issuer CN exactly. The default IPA CA is named "ipa" but its
+  # issuer CN is configurable because its subject DN is not necessarily "ipa".
+  # Lightweight sub-CAs must also carry at least leaf + sub-CA in the PEM.
+  ansible.builtin.set_fact:
+    ipa_cert_needs_enrollment: >-
+      {{ not ipa_cert_stat.stat.exists or not ipa_key_stat.stat.exists or
+         (
+           ((ipa_cert_info.issuer | default({}, true)).commonName | default('') | lower)
+           != (
+             (reverse_proxy_ipa_default_ca_issuer_cn if ipa_cert.ca == 'ipa' else ipa_cert.ca) | lower
+           )
+         ) or
+         (
+           ipa_cert.ca != 'ipa' and
+           ((ipa_cert_pem.content | default('') | b64decode | regex_findall('-----BEGIN CERTIFICATE-----') | length) < 2)
+         ) or
+         ('DNS:' ~ ipa_cert.san_dns) not in
+           (ipa_cert_info.subject_alt_name | default([], true)) or
+         not (
+           ipa_cert.eku in (ipa_cert_info.extended_key_usage | default([], true)) or
+           (ipa_cert.eku == 'clientAuth' and
+            'TLS Web Client Authentication' in
+              (ipa_cert_info.extended_key_usage | default([], true))) or
+           (ipa_cert.eku == 'serverAuth' and
+            'TLS Web Server Authentication' in
+              (ipa_cert_info.extended_key_usage | default([], true)))
+         ) or
+         not (ipa_cert_info.valid_at.renewal_threshold | default(false)) }}
+    ipa_cert_needs_keytab: >-
+      {{ not ipa_keytab_stat.stat.exists or
+         not (ipa_keytab_usable | default(false) | bool) }}
+
+- name: IPA certificate | validate admin credentials available for service keytab bootstrap
+  ansible.builtin.assert:
+    that: reverse_proxy_ipa_admin_password | length > 0
+    fail_msg: >-
+      vhost {{ virtual_host.name }} needs FreeIPA service principal/keytab export
+      on idm, so reverse_proxy_ipa_admin_password/company_realm_password must be set.
+  when: ipa_cert_needs_keytab
+
+- name: IPA certificate | ensure service principal {{ ipa_cert.principal }}
+  freeipa.ansible_freeipa.ipaservice:
+    ipaadmin_password: "{{ reverse_proxy_ipa_admin_password }}"
+    name: "{{ ipa_cert.principal }}"
+    force: true
+    skip_host_check: true
+  delegate_to: "{{ groups[reverse_proxy_idm_group] | first }}"
+  become: true
+  no_log: "{{ secure_logs | default(true) }}"
+  when: ipa_cert_needs_keytab or (ipa_cert_needs_enrollment and (reverse_proxy_ipa_admin_password | length > 0))
+
+# --- Non-rotating service keytab export on the IPA master (0700 tempdir) ------
+- name: IPA certificate | export service keytab on idm and shuttle to proxy host
+  when: ipa_cert_needs_keytab
+  block:
+    - name: IPA certificate | create root-only staging directory on idm
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: reverse-proxy-keytab-
+      delegate_to: "{{ groups[reverse_proxy_idm_group] | first }}"
+      become: true
+      register: ipa_keytab_idm_tmpdir
+
+    - name: IPA certificate | probe stored service key on idm
+      # SHELL EXCEPTION: kadmin.local is required to inspect and export the KDB;
+      # no native module provides this non-rotating ktadd workflow.
+      ansible.builtin.shell: |
+        set -o pipefail
+        kadmin.local -q "getprinc {{ ipa_cert_principal_full }}" \
+          | grep -q "^Key: vno [1-9][0-9]*"
+      delegate_to: "{{ groups[reverse_proxy_idm_group] | first }}"
+      become: true
+      register: ipa_keytab_kdb_probe
+      failed_when: ipa_keytab_kdb_probe.rc not in [0, 1]
+      changed_when: false
+
+    - name: IPA certificate | export service keytab with initial key generation
+      ansible.builtin.command:
+        cmd: >-
+          kadmin.local -q
+          "ktadd -k {{ ipa_keytab_idm_tmpdir.path }}/service.keytab {{ ipa_cert_principal_full }}"
+      delegate_to: "{{ groups[reverse_proxy_idm_group] | first }}"
+      become: true
+      register: ipa_keytab_export_initial
+      changed_when: "'added to keytab' in ipa_keytab_export_initial.stdout"
+      when: ipa_keytab_kdb_probe.rc != 0
+
+    - name: IPA certificate | export service keytab without rotating the key
+      ansible.builtin.command:
+        cmd: >-
+          kadmin.local -q
+          "ktadd -norandkey -k {{ ipa_keytab_idm_tmpdir.path }}/service.keytab {{ ipa_cert_principal_full }}"
+      delegate_to: "{{ groups[reverse_proxy_idm_group] | first }}"
+      become: true
+      register: ipa_keytab_export_reexport
+      changed_when: "'added to keytab' in ipa_keytab_export_reexport.stdout"
+      when: ipa_keytab_kdb_probe.rc == 0
+
+    - name: IPA certificate | lock down staging keytab on idm
+      ansible.builtin.file:
+        path: "{{ ipa_keytab_idm_tmpdir.path }}/service.keytab"
+        owner: root
+        group: root
+        mode: '0600'
+      delegate_to: "{{ groups[reverse_proxy_idm_group] | first }}"
+      become: true
+
+    - name: IPA certificate | read service keytab from idm
+      ansible.builtin.slurp:
+        src: "{{ ipa_keytab_idm_tmpdir.path }}/service.keytab"
+      delegate_to: "{{ groups[reverse_proxy_idm_group] | first }}"
+      become: true
+      no_log: "{{ secure_logs | default(true) }}"
+      register: ipa_keytab_slurp
+
+    - name: IPA certificate | install service keytab locally
+      ansible.builtin.copy:
+        content: "{{ ipa_keytab_slurp.content | b64decode }}"
+        dest: "{{ ipa_cert_local_keytab }}"
+        owner: root
+        group: root
+        mode: '0600'
+      become: true
+      no_log: "{{ secure_logs | default(true) }}"
+  always:
+    - name: IPA certificate | remove staging directory from idm
+      ansible.builtin.file:
+        path: "{{ ipa_keytab_idm_tmpdir.path }}"
+        state: absent
+      delegate_to: "{{ groups[reverse_proxy_idm_group] | first }}"
+      become: true
+      when: ipa_keytab_idm_tmpdir is defined and ipa_keytab_idm_tmpdir.path is defined
+
+- name: IPA certificate | enforce local service keytab permissions
+  ansible.builtin.file:
+    path: "{{ ipa_cert_local_keytab }}"
+    owner: root
+    group: root
+    mode: '0600'
+  become: true
+  when: ipa_keytab_stat.stat.exists or ipa_cert_needs_keytab
+
+# --- Local keypair, CSR and service-keytab certificate enrollment -------------
+- name: IPA certificate | remove stale pending certificate and CSR before enrollment
+  # Keep the installed certificate in place until its replacement is issued.
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ ipa_cert_pending_cert }}"
+    - "{{ ipa_cert_local_csr }}"
+  become: true
+  when: ipa_cert_needs_enrollment
+
+- name: IPA certificate | create private key when missing
+  community.crypto.openssl_privatekey:
+    path: "{{ ipa_cert_pending_key }}"
+    owner: root
+    group: root
+    mode: '0600'
+  become: true
+  when: ipa_cert_needs_enrollment and not ipa_key_stat.stat.exists
+
+- name: IPA certificate | create certificate signing request
+  community.crypto.openssl_csr:
+    path: "{{ ipa_cert_local_csr }}"
+    privatekey_path: >-
+      {{ ipa_cert_local_key if ipa_key_stat.stat.exists else ipa_cert_pending_key }}
+    common_name: "{{ ipa_cert.common_name }}"
+    subject_alt_name:
+      - "DNS:{{ ipa_cert.san_dns }}"
+    key_usage:
+      - digitalSignature
+      - keyEncipherment
+    extended_key_usage:
+      - "{{ ipa_cert.eku }}"
+  become: true
+  when: ipa_cert_needs_enrollment
+
+- name: IPA certificate | enroll full-chain certificate using service keytab
+  # Authenticate with the vhost's own service keytab (never the realm admin
+  # password on the edge proxy host). This also validates CA ACL authorization
+  # at converge time rather than deferring ACL failures to unattended renewal.
+  when: ipa_cert_needs_enrollment
+  block:
+    - name: IPA certificate | create root-only scratch ticket directory
+      ansible.builtin.file:
+        path: /run/krb5cc
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+      become: true
+
+    - name: IPA certificate | pre-clear scratch ticket cache
+      ansible.builtin.file:
+        path: "{{ ipa_cert_ccache }}"
+        state: absent
+      become: true
+      changed_when: false
+
+    - name: IPA certificate | mint scratch service ticket from keytab
+      community.general.krb_ticket:
+        keytab: true
+        keytab_path: "{{ ipa_cert_local_keytab }}"
+        principal: "{{ ipa_cert_principal_full }}"
+        cache_name: "{{ ipa_cert_ccache }}"
+      become: true
+      no_log: "{{ secure_logs | default(true) }}"
+      changed_when: false
+
+    - name: IPA certificate | request full-chain certificate
+      freeipa.ansible_freeipa.ipacert:
+        ca: "{{ ipa_cert.ca }}"
+        principal: "{{ ipa_cert.principal }}"
+        profile_id: "{{ ipa_cert.profile_id }}"
+        csr_file: "{{ ipa_cert_local_csr }}"
+        certificate_out: "{{ ipa_cert_pending_cert }}"
+        chain: true
+        state: requested
+      environment:
+        KRB5CCNAME: "{{ ipa_cert_ccache }}"
+        LC_ALL: C
+      become: true
+      no_log: "{{ secure_logs | default(true) }}"
+  always:
+    - name: IPA certificate | remove scratch service ticket
+      ansible.builtin.file:
+        path: "{{ ipa_cert_ccache }}"
+        state: absent
+      become: true
+      changed_when: false
+
+- name: IPA certificate | install newly issued certificate and key as a pair
+  when: ipa_cert_needs_enrollment
+  block:
+    - name: IPA certificate | install pending private key when it was missing
+      ansible.builtin.copy:
+        src: "{{ ipa_cert_pending_key }}"
+        dest: "{{ ipa_cert_local_key }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: '0600'
+      become: true
+      when: not ipa_key_stat.stat.exists
+
+    - name: IPA certificate | install newly issued certificate
+      # The old certificate remains untouched if ipacert or this copy fails.
+      ansible.builtin.copy:
+        src: "{{ ipa_cert_pending_cert }}"
+        dest: "{{ ipa_cert_local_cert }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: '0644'
+      become: true
+  rescue:
+    - name: IPA certificate | restore missing-key state after pair failure
+      ansible.builtin.file:
+        path: "{{ ipa_cert_local_key }}"
+        state: absent
+      become: true
+      when: not ipa_key_stat.stat.exists
+
+    - name: IPA certificate | fail pair installation
+      ansible.builtin.fail:
+        msg: >-
+          vhost {{ virtual_host.name }} could not install the newly issued
+          certificate/private-key pair; the previous certificate was preserved.
+  always:
+    - name: IPA certificate | remove pending enrollment artifacts
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ ipa_cert_pending_cert }}"
+        - "{{ ipa_cert_pending_key }}"
+      become: true
+
+# --- Stage proxy files and persist the unattended-renewal descriptor ----------
+- name: IPA certificate | stage certificate into proxy mount
+  ansible.builtin.copy:
+    src: "{{ ipa_cert_local_cert }}"
+    dest: "{{ ipa_cert_proxy_cert }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: '0644'
+  become: true
+  notify: Reload nginx-proxy
+
+- name: IPA certificate | stage private key into proxy mount
+  ansible.builtin.copy:
+    src: "{{ ipa_cert_local_key }}"
+    dest: "{{ ipa_cert_proxy_key }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: '0600'
+  become: true
+  notify: Reload nginx-proxy
+
+- name: IPA certificate | write renewal descriptor
+  ansible.builtin.template:
+    src: reverse-proxy-cert.conf.j2
+    dest: "{{ ipa_cert_descriptor }}"
+    owner: root
+    group: root
+    mode: '0644'
+  become: true

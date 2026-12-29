@@ -2,4 +2,8 @@
 roles:
   # Install a role from Ansible Galaxy.
   - name: geerlingguy.docker
+    src: git+https://github.com/geerlingguy/ansible-role-docker.git
+    version: 8.0.1
   - name: mrlesmithjr.manage_lvm
+    src: git+https://github.com/mrlesmithjr/ansible-manage-lvm.git
+    version: v0.2.14

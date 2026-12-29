@@ -1,0 +1,112 @@
+---
+- name: IPA certificates | build certificate specifications
+  ansible.builtin.set_fact:
+    reverse_proxy_ipa_specs: >-
+      {{ (
+        [{
+          'kind': 'upstream',
+          'local_name': virtual_host.name ~ '-upstream-client',
+          'proxy_name': virtual_host.name ~ '-upstream-client',
+          'ca': virtual_host.ipa_upstream_client_cert.ca,
+          'principal': virtual_host.ipa_upstream_client_cert.principal,
+          'profile_id': virtual_host.ipa_upstream_client_cert.profile_id,
+          'common_name': virtual_host.ipa_upstream_client_cert.principal.split('/')[-1],
+          'san_dns': virtual_host.ipa_upstream_client_cert.principal.split('/')[-1],
+          'eku': 'clientAuth'
+        }]
+        if virtual_host.ipa_upstream_client_cert is defined else []
+      ) + (
+        [{
+          'kind': 'frontend',
+          'local_name': virtual_host.name ~ '-frontend',
+          'proxy_name': virtual_host.name,
+          'ca': virtual_host.ipa_frontend_ca | default(reverse_proxy_ipa_ca_name),
+          'principal': 'HTTPS/' ~ virtual_host.name,
+          'profile_id': virtual_host.ipa_frontend_profile_id | default(reverse_proxy_ipa_certificate_profile),
+          'common_name': virtual_host.name,
+          'san_dns': virtual_host.name,
+          'eku': 'serverAuth'
+        }]
+        if (not (virtual_host.gen_certs | default(false) | bool) and
+            virtual_host.ipa_frontend_cert | default(false) | bool) else []
+      ) }}
+
+- name: IPA certificates | remove retired renewal descriptors for disabled certificate kinds
+  ansible.builtin.file:
+    path: "{{ reverse_proxy_pki_path }}/{{ item.filename }}"
+    state: absent
+  loop:
+    - filename: "{{ virtual_host.name }}-upstream-client.conf"
+      enabled: "{{ virtual_host.ipa_upstream_client_cert is defined }}"
+    - filename: "{{ virtual_host.name }}-frontend.conf"
+      enabled: >-
+        {{ not (virtual_host.gen_certs | default(false) | bool) and
+           (virtual_host.ipa_frontend_cert | default(false) | bool) }}
+  loop_control:
+    label: "{{ item.filename }}"
+  when: not (item.enabled | bool)
+  become: true
+
+- name: IPA certificates | enroll and stage each certificate
+  ansible.builtin.include_tasks: ipa-certificate.yml
+  loop: "{{ reverse_proxy_ipa_specs }}"
+  loop_control:
+    loop_var: ipa_cert
+    label: "{{ virtual_host.name }}/{{ ipa_cert.kind }}"
+  vars:
+    ipa_cert_local_cert: "{{ reverse_proxy_pki_path }}/{{ ipa_cert.local_name }}.crt"
+    ipa_cert_local_key: "{{ reverse_proxy_pki_path }}/{{ ipa_cert.local_name }}.key"
+    ipa_cert_local_csr: "{{ reverse_proxy_pki_path }}/{{ ipa_cert.local_name }}.csr"
+    ipa_cert_pending_cert: "{{ reverse_proxy_pki_path }}/{{ ipa_cert.local_name }}.crt.pending"
+    ipa_cert_pending_key: "{{ reverse_proxy_pki_path }}/{{ ipa_cert.local_name }}.key.pending"
+    # Both certificate kinds for a vhost use the same HTTPS principal/keytab.
+    ipa_cert_local_keytab: "{{ reverse_proxy_pki_path }}/{{ virtual_host.name }}.keytab"
+    ipa_cert_descriptor: "{{ reverse_proxy_pki_path }}/{{ ipa_cert.local_name }}.conf"
+    ipa_cert_proxy_cert: "{{ docker_shared_data_nginx_proxy_certs_path }}/{{ ipa_cert.proxy_name }}.crt"
+    ipa_cert_proxy_key: "{{ docker_shared_data_nginx_proxy_certs_path }}/{{ ipa_cert.proxy_name }}.key"
+    ipa_cert_ccache: "/run/krb5cc/{{ ipa_cert.local_name }}.cert_enroll.ccache"
+    ipa_cert_principal_full: "{{ ipa_cert.principal }}@{{ reverse_proxy_idm_domain | upper }}"
+
+- name: IPA certificates | install renewal units
+  when: >-
+    reverse_proxy_ipa_specs | length > 0 and
+    not (reverse_proxy_ipa_renewal_installed | default(false) | bool)
+  block:
+    - name: IPA certificates | install renewal script
+      ansible.builtin.template:
+        src: reverse-proxy-cert-renew.sh.j2
+        dest: /usr/local/sbin/reverse-proxy-cert-renew.sh
+        owner: root
+        group: root
+        mode: '0755'
+      become: true
+
+    - name: IPA certificates | install renewal service
+      ansible.builtin.template:
+        src: reverse-proxy-cert-renew.service.j2
+        dest: /etc/systemd/system/reverse-proxy-cert-renew.service
+        owner: root
+        group: root
+        mode: '0644'
+      become: true
+
+    - name: IPA certificates | install renewal timer
+      ansible.builtin.template:
+        src: reverse-proxy-cert-renew.timer.j2
+        dest: /etc/systemd/system/reverse-proxy-cert-renew.timer
+        owner: root
+        group: root
+        mode: '0644'
+      become: true
+
+    - name: IPA certificates | enable and start renewal timer
+      ansible.builtin.systemd:
+        name: reverse-proxy-cert-renew.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+      become: true
+
+    - name: IPA certificates | record renewal units installed
+      ansible.builtin.set_fact:
+        reverse_proxy_ipa_renewal_installed: true

@@ -2,9 +2,11 @@
 
 dependency:
   name: galaxy
+  enabled: ${DEPENDENCY_ENABLED:-True}
   options:
-    role-file: requirements-standalone.yml
+    role-file: ${REQUIREMENTS_PATH:-requirements-standalone.yml}
     requirements-file: requirements-collections.yml
+    no-deps: true
 driver:
   name: vagrant
   # Molecule does not merge lists: override with the full option set.
@@ -21,7 +23,7 @@ driver:
   provider:
     name: parallels
 platforms:
-  - name: proxy.osgiliath.test
+  - name: proxy.${MOLECULE_DOMAIN:-proxy.test}
     box: ${TESTBOX:-bento/fedora-42}
     provider_options:
       cpus: 2

@@ -1,0 +1,63 @@
+---
+
+- name: Initialize persisted virtual host registry
+  ansible.builtin.set_fact:
+    vhost_meta_registry: []
+
+- name: Find persisted virtual host metadata
+  ansible.builtin.find:
+    paths: "{{ docker_shared_data_nginx_proxy_meta_path }}"
+    patterns: "*.json"
+    file_type: file
+  register: vhost_meta_files
+  become: true
+
+- name: Read persisted virtual host metadata
+  ansible.builtin.slurp:
+    src: "{{ item.path }}"
+  become: true
+  loop: "{{ vhost_meta_files.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  register: vhost_meta_documents
+
+- name: Parse persisted virtual host metadata
+  ansible.builtin.set_fact:
+    vhost_meta_registry: >-
+      {{ vhost_meta_registry + [item.content | b64decode | from_json] }}
+  loop: "{{ vhost_meta_documents.results }}"
+  loop_control:
+    label: "{{ item.item.path | default('metadata') }}"
+  when: item.content is defined
+
+- name: Compute nginx-proxy container settings from persisted vhosts
+  ansible.builtin.set_fact:
+    nginx_proxy_volumes: >-
+      {{ (
+        (vhost_meta_registry | map(attribute='volumes') | list | flatten)
+        + [
+          docker_shared_data_nginx_proxy_certs_path + ':/etc/nginx/certs',
+          docker_shared_data_nginx_proxy_vhosts_path + ':/etc/nginx/vhost.d',
+          docker_shared_data_nginx_proxy_confd_path + ':/etc/nginx/conf.d',
+          docker_shared_data_nginx_proxy_html_path + ':/usr/share/nginx/html',
+          docker_shared_data_nginx_proxy_log_path + ':/var/log/nginx'
+        ]
+      ) | unique | list }}
+    nginx_proxy_docker_gen_volumes: >-
+      {{ [
+        '/var/run/docker.sock:/tmp/docker.sock:ro',
+        docker_shared_data_nginx_proxy_template_path + ':/etc/docker-gen/templates:ro',
+        docker_shared_data_nginx_proxy_certs_path + ':/etc/nginx/certs',
+        docker_shared_data_nginx_proxy_vhosts_path + ':/etc/nginx/vhost.d',
+        docker_shared_data_nginx_proxy_confd_path + ':/etc/nginx/conf.d',
+        docker_shared_data_nginx_proxy_html_path + ':/usr/share/nginx/html'
+      ] }}
+    nginx_proxy_dhparam_generation: >-
+      {{ 'true' if vhost_meta_registry | selectattr('gen_certs', 'equalto', True) | list | length > 0 else 'false' }}
+    nginx_proxy_default_host: >-
+      {{ vhost_meta_registry
+         | sort(attribute='order')
+         | selectattr('default_host', 'equalto', True)
+         | map(attribute='name')
+         | first
+         | default('') }}
