@@ -1,0 +1,19 @@
+= Table of Contents — Let's Encrypt Reverse Proxy
+:description: Complete Diataxis index for the tcharl.reverse_proxy Antora documentation fragment.
+
+[.lead]
+Browse all documentation articles for `tcharl.reverse_proxy` organized by **Why**, **What**, and **How**.
+
+== Why — Value & Rationale
+
+* **Explanation:** xref:why/explanation/single-edge-tls-and-mtls-gateway.adoc[Single Edge HTTPS Ingress & Authenticating Proxy]
+
+== What — Architecture
+
+* **Explanation:** xref:what/explanation/openresty-socat-acme-architecture.adoc[OpenResty, docker-gen, Socat & FreeIPA PKI Architecture]
+
+== How — Operations & Reference
+
+* **How-To Guide (User):** xref:how/how-to/expose-service-proxy-user.adoc[Expose a Web Service via virtual_hosts]
+* **How-To Guide (Admin):** xref:how/how-to/expose-kubernetes-api-mtls-admin.adoc[Expose Kubernetes API (:443 mTLS) & Manage FreeIPA PKI]
+* **Reference:** xref:how/reference/role-variables.adoc[Role Variables Reference]

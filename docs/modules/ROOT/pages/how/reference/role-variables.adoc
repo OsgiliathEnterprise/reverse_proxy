@@ -1,0 +1,62 @@
+= Role Variables Reference (`tcharl.reverse_proxy`)
+:description: Default configuration variables and virtual_hosts entry contract for tcharl.reverse_proxy.
+:keywords: tcharl.reverse_proxy variables, virtual_hosts schema, reverse_proxy_pki_path, letsencrypt_default_email
+
+[.lead]
+Top-level default variables defined in `ansible/roles/tcharl.reverse_proxy/defaults/main.yml`, followed by the per-entry `virtual_hosts` dictionary keys accepted in inventory `group_vars`.
+
+== Role Default Variables
+
+// BEGIN AUTO-GENERATED: variables:tcharl.reverse_proxy -- do not edit between markers
+[cols="2,2,3",options="header"]
+|===
+|Variable |Default |Comment
+
+|`disable_vhost_configuration` |`false` |-
+|`reverse_proxy_firewall_zone` |`docker` |-
+|`docker_shared_data` |`/usr/share/dockerdata` |Reverse proxy
+|`docker_shared_data_nginx_proxy_path` |`"{{ docker_shared_data }}/nginx"` |-
+|`docker_shared_data_nginx_proxy_certs_path` |`"{{ docker_shared_data_nginx_proxy_path }}/pki"` |-
+|`docker_shared_data_nginx_proxy_confd_path` |`"{{ docker_shared_data_nginx_proxy_path }}/conf.d"` |-
+|`docker_shared_data_nginx_proxy_template_path` |`"{{ docker_shared_data_nginx_proxy_path }}/docker-gen"` |-
+|`docker_shared_data_nginx_proxy_meta_path` |`"{{ docker_shared_data_nginx_proxy_path }}/vhosts.meta.d"` |-
+|`docker_shared_data_letsencrypt_path` |`"{{ docker_shared_data_nginx_proxy_path }}/letsencrypt"` |-
+|`docker_shared_data_nginx_proxy_auth_path` |`"{{ docker_shared_data_nginx_proxy_path }}/auth"` |-
+|`docker_shared_data_nginx_proxy_vhosts_path` |`"{{ docker_shared_data_nginx_proxy_path }}/vhost.d"` |-
+|`docker_shared_data_nginx_proxy_html_path` |`"{{ docker_shared_data_nginx_proxy_path }}/html"` |-
+|`docker_shared_data_nginx_proxy_log_path` |`"{{ docker_shared_data_nginx_proxy_path }}/logs"` |-
+|`ansible_containerization_docker_network_interface` |`docker0` |-
+|`reverse_proxy_resolvers` |`"8.8.8.8"` |-
+|`reverse_proxy_idm_group` |`ipaservers` |-
+|`reverse_proxy_cert_renewal_threshold_days` |`14` |-
+|`reverse_proxy_pki_path` |`/etc/reverse-proxy/pki` |-
+|`reverse_proxy_renewal_state_dir` |`/var/lib/reverse-proxy-cert-renew` |-
+|`reverse_proxy_idm_domain` |`"{{ company_domain \| default('osgiliath.test') }}"` |-
+|`reverse_proxy_ipa_ca_name` |`ipa` |-
+|`reverse_proxy_ipa_default_ca_issuer_cn` |`Certificate Authority` |-
+|`reverse_proxy_ipa_certificate_profile` |`caIPAserviceCert` |-
+|`reverse_proxy_ipa_admin_password` |`"{{ company_realm_password \| default('') }}"` |-
+|`letsencrypt_default_email` |`<contact-email>` |-
+|`standalone_role` |`True` |-
+|`reverse_proxy_nginx_image` |`"openresty/openresty@sha256:761047d688bb91fe4eb42c42a05c794c54f274ee769ad54802b2c06247e8c38c"` |-
+|`reverse_proxy_docker_gen_image` |`"nginxproxy/docker-gen@sha256:425293075e60038cbfc4a0e9d12e6db56c19b35d314da9961cf94b98d6e8ca8f"` |-
+|`reverse_proxy_socat_image` |`"alpine/socat"` |-
+|`reverse_proxy_acme_companion_image` |`"nginxproxy/acme-companion"` |-
+|===
+// END AUTO-GENERATED
+
+== `virtual_hosts` Entry Contract
+
+[cols="2,1,4",options="header"]
+|===
+|Key |Type |Purpose
+
+|`name` |string |Public `Host:` / SNI FQDN served by `nginx-proxy` (required).
+|`upstream` / `redirect_on_group_machine_ip` |string |Static `<host>:<port>` target (`container: false`) or dynamic Ansible inventory group/host resolved via `nic_name` (default `default_ipv4`) and `upstream_port`.
+|`proto` |string |Upstream protocol (`http` or `https`).
+|`gen_certs` / `ipa_frontend_cert` |bool |`gen_certs: true` enables Let's Encrypt via `acme-companion`; `ipa_frontend_cert: true` (with `gen_certs: false`) enrolls a FreeIPA `serverAuth` fullchain certificate.
+|`verify_upstream_tls` |bool |Enables strict upstream X.509 verification using `proxy_ssl_trusted_certificate`, optional `proxy_ssl_trusted_certificate_name`, and `upstream_hostname` SNI.
+|`verify_client_tls` |bool |Validates downstream client mTLS against `ssl_client_certificate` (`ssl_verify_depth`, `expected_client_issuer_cn`) and translates `CN`/`O` headers when `authenticating_proxy_headers: true`.
+|`ipa_upstream_client_cert` |dict |Enrolls a FreeIPA `clientAuth` cert (`ca`, `principal`, `profile_id`) with unattended service-keytab renewal (mutually exclusive with `proxy_ssl_certificate` / `proxy_ssl_certificate_key`).
+|`proxy_streaming` |bool |Defaults to `true` (WebSocket upgrade + unbuffered streaming); set `false` to retain NGINX response/request buffering.
+|===

@@ -1,0 +1,15 @@
+= OpenResty, docker-gen, Socat & FreeIPA PKI Architecture
+:description: Internal container topology, vhost template generation, streaming defaults, client mTLS maps, and systemd keytab renewal in tcharl.reverse_proxy.
+:keywords: openresty docker-gen socat, variables_hash_bucket_size 256, reverse-proxy-cert-renew.timer, proxy_ssl_trusted_certificate_name
+
+[.lead]
+`tcharl.reverse_proxy` combines dynamic Docker label discovery with deterministic Ansible template validation to proxy both local containers and remote LAN VMs.
+
+image::architecture.svg[tcharl.reverse_proxy container and PKI architecture]
+
+== Core Subsystems
+
+* **OpenResty + `docker-gen` + `acme-companion`:** Runs `openresty/openresty` alongside `nginxproxy/docker-gen` and `nginxproxy/acme-companion` sharing `/usr/share/dockerdata/nginx`, while opening firewalld rules through xref:routing::index.adoc[`tcharl.ansible_routing`].
+* **Dynamic LAN bridging via `alpine/socat`:** When a `virtual_hosts` item specifies `redirect_on_group_machine_ip` (optionally scoped by `nic_name` and `upstream_port`) or `container: false`, the role launches a dedicated `socat` container carrying `VIRTUAL_HOST`, `VIRTUAL_PROTO`, and `LETSENCRYPT_HOST`. Streaming (`Upgrade`, `Connection`, `proxy_buffering off`, `proxy_request_buffering off`) is enabled by default unless `proxy_streaming: false` is set.
+* **Authenticating-proxy identity maps (`00-hash.conf` + `10-auth-proxy-*.conf`):** Installs `variables_hash_bucket_size 256` ahead of generated auth maps, sets `ssl_verify_client optional` on authenticating vhosts so NGINX returns clean HTTP `401` (anonymous) or `403` (invalid/wrong-issuer cert), extracts `CN` and `O` regardless of RFC 2253 RDN order into `X-Remote-User` / `X-Remote-Group`, strips all client-sent `X-Remote-*` headers, and clears `Authorization` when cert-authenticated.
+* **Keytab-only FreeIPA PKI & timer renewal:** Supports static client certs (`proxy_ssl_certificate` / `proxy_ssl_certificate_key`), FreeIPA-enrolled upstream client certs (`ipa_upstream_client_cert`), and non-ACME FreeIPA frontend certs (`ipa_frontend_cert: true`). `/etc/reverse-proxy/pki/*.conf` descriptors drive `reverse-proxy-cert-renew.timer`, which renews within `reverse_proxy_cert_renewal_threshold_days` (14 days), validates `nginx -t`, and reloads `nginx-proxy`.

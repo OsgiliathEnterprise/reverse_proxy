@@ -1,0 +1,10 @@
+* xref:index.adoc[Overview (Why · What · How)]
+* xref:toc.adoc[Table of Contents]
+* Why
+** xref:why/explanation/single-edge-tls-and-mtls-gateway.adoc[Single Edge HTTPS Ingress & Authenticating Proxy]
+* What
+** xref:what/explanation/openresty-socat-acme-architecture.adoc[OpenResty, docker-gen, Socat & FreeIPA PKI Architecture]
+* How
+** xref:how/how-to/expose-service-proxy-user.adoc[Expose a Web Service via virtual_hosts]
+** xref:how/how-to/expose-kubernetes-api-mtls-admin.adoc[Expose Kubernetes API (:443 mTLS) & Manage FreeIPA PKI]
+** xref:how/reference/role-variables.adoc[Role Variables Reference]

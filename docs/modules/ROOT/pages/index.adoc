@@ -1,0 +1,40 @@
+= Let's Encrypt Reverse Proxy (`tcharl.reverse_proxy`)
+:description: Containerized OpenResty, docker-gen, Let's Encrypt acme-companion, and socat edge reverse proxy with FreeIPA upstream TLS and Kubernetes mTLS auth.
+:keywords: nginx-proxy letsencrypt ansible, reverse proxy virtual_hosts, kubernetes apiserver mtls, freeipa ca upstream tls, tcharl.reverse_proxy
+
+[.lead]
+include::partial$pitch.adoc[]
+
+== Why — Value & Lifecycle Position
+
+* **One hardened `:443` perimeter:** Funnels every browser application, FreeIPA/Cockpit admin UI, and external `kubectl` API session through SNI virtual hosts on `rpi3` so `:6443` or internal VM ports are never exposed directly on the WAN router.
+* **End-to-end TLS & identity translation:** Pairs public Let's Encrypt certificates with strict FreeIPA CA verification on upstream legs, plus optional downstream client mTLS (`expected_client_issuer_cn`) and FreeIPA-enrolled `kubernetes-front-proxy-ca` client certificates.
+* **Runs after the Kubernetes mesh (`2.11` → `2.12`) and before Cockpit (`2.13`):** Establishes the base `virtual_hosts` container stack on `reverse_proxy` before `tcharl.fedora_cockpit` unions its role-owned `infra.<domain>` endpoint.
+* Rationale: xref:why/explanation/single-edge-tls-and-mtls-gateway.adoc[Single Edge HTTPS Ingress & Authenticating Proxy].
+
+== What — Illustrated Architecture
+
+image::architecture.svg[tcharl.reverse_proxy OpenResty, acme-companion, socat, and FreeIPA mTLS pipeline]
+
+`tcharl.reverse_proxy` orchestrates `openresty/openresty`, `nginxproxy/docker-gen`, `nginxproxy/acme-companion`, per-vhost `alpine/socat` containers, and a keytab-authenticated systemd certificate renewal timer (`reverse-proxy-cert-renew.timer`). See xref:what/explanation/openresty-socat-acme-architecture.adoc[OpenResty, docker-gen, Socat & FreeIPA PKI Architecture].
+
+== How — Quick Usage & Configuration
+
+[source,yaml]
+----
+virtual_hosts:
+  - name: app.osgiliath.net
+    redirect_on_group_machine_ip: kube_master
+    upstream_port: 8443
+    proto: https
+    gen_certs: true
+    verify_upstream_tls: true
+    proxy_ssl_trusted_certificate: /etc/ipa/ca.crt
+    proxy_ssl_trusted_certificate_name: app.osgiliath.net-upstream-ca.crt
+    upstream_hostname: master.internal.osgiliath.net
+----
+
+* Publish web apps & role-owned vhosts (User): xref:how/how-to/expose-service-proxy-user.adoc[Expose a web service through the reverse proxy]
+* Expose Kubernetes API `:443` mTLS & FreeIPA PKI (Admin): xref:how/how-to/expose-kubernetes-api-mtls-admin.adoc[Expose the Kubernetes API (:443 mTLS) & manage FreeIPA PKI]
+* Variables: xref:how/reference/role-variables.adoc[Role variables reference]
+* Full index: xref:toc.adoc[Fragment Table of Contents]

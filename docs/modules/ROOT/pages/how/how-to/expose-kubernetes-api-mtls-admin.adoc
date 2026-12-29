@@ -1,0 +1,79 @@
+= Expose Kubernetes API (`:443` mTLS) & Manage FreeIPA PKI
+:page-persona: admin
+:description: Configure Kubernetes API authenticating-proxy mTLS over :443, FreeIPA front-proxy client certificates, and unattended keytab renewal on tcharl.reverse_proxy.
+:keywords: kubernetes apiserver reverse proxy mtls, authenticating_proxy_headers, ipa_upstream_client_cert, expected_client_issuer_cn, reverse-proxy-cert-renew
+
+[.lead]
+This operator guide shows how to publish `kube-apiserver` over `:443` using client mTLS identity translation (`X-Remote-User` / `X-Remote-Group`) and FreeIPA-enrolled `kubernetes-front-proxy-ca` upstream credentials, as well as how to configure non-ACME FreeIPA frontend or static upstream certificates.
+
+For publishing standard web applications, see xref:how/how-to/expose-service-proxy-user.adoc[Expose a Web Service via `virtual_hosts`].
+
+== Prerequisites
+
+* `[kube_endpoint:children]` in your inventory groups `kube_master` and `reverse_proxy`, and `kube_public_hostname` (e.g. `platform.<domain>`) is set so the API server's serving SANs and consumer kubeconfig match.
+* Public DNS for `platform.<domain>` routes `80/tcp` and `443/tcp` to `reverse_proxy` (`rpi3`), enrolled in FreeIPA (`/etc/ipa/ca.crt` present).
+* `reverse_proxy_ipa_admin_password` (defaulting to `company_realm_password`) is supplied via Ansible Vault for delegated principal/keytab creation on `ipaservers`.
+
+== Steps
+
+=== 1. Declare the Authenticating Kubernetes API Vhost (`:443`)
+
+The Kubernetes API is published as an HTTPS vhost on `:443`, **never** as a raw TCP `:6443` forward (do not add `forwarding-to-kubernetes` or open `:6443` externally). Declare the `{{ kube_public_hostname }}` entry in `ansible/inventories/configure-vms/group_vars/reverse_proxy/vars.yml`:
+
+[source,yaml]
+----
+virtual_hosts:
+  - name: platform.<domain>
+    redirect_on_group_machine_ip: kube_master
+    proto: https
+    gen_certs: true
+    verify_upstream_tls: true
+    proxy_ssl_trusted_certificate: /etc/ipa/ca.crt
+    proxy_ssl_trusted_certificate_name: >-
+      platform.<domain>-upstream-ca.crt
+    upstream_hostname: platform.<domain>
+    verify_client_tls: true
+    ssl_client_certificate: /etc/ipa/ca.crt
+    expected_client_issuer_cn: kubeclusteradm
+    authenticating_proxy_headers: true
+    ipa_upstream_client_cert:
+      ca: kubernetes-front-proxy-ca
+      principal: "HTTPS/platform.<domain>"
+      profile_id: caIPAserviceCert
+    client_max_body_size: 0
+    proxy_read_timeout: 3600
+    proxy_send_timeout: 3600
+    proxy_streaming: true
+    additional_nginx_headers:
+      - "proxy_http_version 1.1"
+----
+
+How edge authentication behaves at runtime:
+
+* **Pinned client issuer (`expected_client_issuer_cn: kubeclusteradm`):** Only client certificates signed directly by the `kubeclusteradm` sub-CA pass; sibling or realm root CAs cannot impersonate cluster users. Invalid or wrong-issuer certificates receive `HTTP 403`; anonymous requests without a Bearer token receive `HTTP 401`.
+* **Header translation & anti-spoofing:** Extracts `CN` and `O` (in any RFC 2253 RDN order) into `X-Remote-User` and `X-Remote-Group` (customizable via `auth_proxy_user_header`, `auth_proxy_group_header`, `auth_proxy_clear_headers_pattern`), strips every client-supplied `X-Remote-*` header, and clears `Authorization` on cert-authenticated requests (while forwarding non-empty Bearer tokens when no client cert is presented).
+
+=== 2. Optional: FreeIPA Frontend Certificates or Static Upstream Certificates
+
+* **Internal / non-ACME FreeIPA frontend TLS (`gen_certs: false`):** Set `ipa_frontend_cert: true` (optionally overriding `ipa_frontend_ca` and `ipa_frontend_profile_id`) to enroll a FreeIPA `serverAuth` fullchain certificate for `HTTPS/<vhost>`. When combined with `ipa_upstream_client_cert`, set the upstream principal to `HTTPS/<vhost>` so both share `/etc/reverse-proxy/pki/<vhost>.keytab` (`0600`).
+* **Static upstream client TLS (mutually exclusive with `ipa_upstream_client_cert`):** Provide absolute proxy-host paths in `proxy_ssl_certificate` and `proxy_ssl_certificate_key` to stage `<vhost>-upstream-client.crt` (`0644`) and `<vhost>-upstream-client.key` (`0600`).
+
+include::partial$virtual-hosts-mechanics.adoc[]
+
+== Verification
+
+. Confirm unauthenticated requests to the Kubernetes API return `401` (proving `ssl_verify_client optional` and authenticating-proxy gating are active) and authenticated `kubectl` calls succeed:
++
+[source,bash]
+----
+curl -sS -o /dev/null -w '%{http_code}\n' https://platform.<domain>/version
+kubectl --kubeconfig ~/.kube/<public_hostname>.kubeconfig get nodes
+----
++
+. Verify unattended FreeIPA keytab renewal timer status on `rpi3` (which renews descriptors in `/etc/reverse-proxy/pki/*.conf` without ever storing the realm admin password on the proxy):
++
+[source,bash]
+----
+sudo systemctl status reverse-proxy-cert-renew.timer
+sudo ls -la /etc/reverse-proxy/pki/
+----

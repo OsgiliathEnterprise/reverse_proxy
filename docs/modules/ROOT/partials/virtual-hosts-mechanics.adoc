@@ -1,0 +1,35 @@
+=== How `tcharl.reverse_proxy` Reconciles Each `virtual_hosts` Entry
+
+For every entry in `virtual_hosts`, `tcharl.reverse_proxy` performs four deterministic steps:
+
+. **Validates the TLS contract early:** When `verify_upstream_tls: true`, asserts `proto: https`, verifies that `proxy_ssl_trusted_certificate` exists on the proxy host, and requires `upstream_hostname` on `redirect_on_group_machine_ip` entries (because the direct TCP peer is a local `socat` container IP that never matches a backend SAN).
+. **Stages isolated CA bundles & renders NGINX snippets:** Stages per-vhost trust bundles into `/usr/share/dockerdata/nginx/pki/` and renders vhost/location configurations under `/usr/share/dockerdata/nginx/vhost.d/` (with WebSocket and unbuffered streaming enabled by default unless `proxy_streaming: false` is set).
+. **Spawns per-endpoint `alpine/socat` containers:** Bridges non-containerized LAN backends (`redirect_on_group_machine_ip` or `container: false` `upstream`) into the Docker bridge with `VIRTUAL_HOST`, `VIRTUAL_PROTO`, and `LETSENCRYPT_HOST` metadata inspected by `docker-gen`.
+. **Reconciles `nginx-proxy` and `letsencrypt-companion`:** Updates the OpenResty proxy (`80/tcp`, `443/tcp`) and `nginxproxy/acme-companion` to obtain and renew Let's Encrypt certificates automatically for every vhost with `gen_certs: true`.
+
+IMPORTANT: **Preventing global client-CA fallback collisions:** When multiple vhosts trust a FreeIPA CA bundle (or when two vhosts reference different host CA files sharing the basename `ca.crt`), set `proxy_ssl_trusted_certificate_name` to a unique per-vhost filename (such as `<public_hostname>-upstream-ca.crt`). This prevents an upstream trust bundle from colliding with `/etc/nginx/certs/ca.crt` and accidentally triggering global client-certificate prompts on sibling vhosts.
+
+=== Apply the Proxy Configuration
+
+From `ansible/`, run the full fleet playbook (or `osgiliath-configure-proxy-cockpit.yml` when updating only `reverse_proxy` and `cockpit`):
+
+[source,bash]
+----
+ansible-playbook -i inventories/configure-vms osgiliath-configure.yml --vault-password-file .vault_pass.txt -K
+----
+
+=== Base Container & ACME Verification
+
+On the `reverse_proxy` host (`rpi3`), confirm `nginx-proxy`, `letsencrypt-companion`, and each vhost's `socat` forwarder are up:
+
+[source,bash]
+----
+sudo docker ps --format "table {{.Names}}\t{{.Image}}\t{{.Status}}"
+----
+
+If a public certificate has not completed ACME issuance yet, inspect the companion logs on `rpi3`:
+
+[source,bash]
+----
+sudo docker logs letsencrypt-companion --tail 50
+----

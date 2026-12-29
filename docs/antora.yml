@@ -1,0 +1,11 @@
+name: reverse-proxy
+title: "Let's Encrypt Reverse Proxy"
+version: ~
+nav:
+  - modules/ROOT/nav.adoc
+asciidoc:
+  attributes:
+    page-story-phase: configure
+    page-story-order: '31'
+    page-story-step: '2.12'
+    page-role-name: tcharl.reverse_proxy

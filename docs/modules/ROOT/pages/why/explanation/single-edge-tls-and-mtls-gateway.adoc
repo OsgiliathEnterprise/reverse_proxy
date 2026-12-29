@@ -1,0 +1,12 @@
+= Single Edge HTTPS Ingress & Authenticating Proxy
+:description: Why Osgiliath terminates public TLS and translates Kubernetes client mTLS on a dedicated edge reverse proxy instead of raw TCP port forwarding.
+:keywords: edge reverse proxy rationale, kubernetes authenticating proxy, letsencrypt freeipa split horizon tls
+
+[.lead]
+Exposing self-hosted services on a single residential or branch public IP requires clean SNI multiplexing on `:443` without surrendering internal zero-trust certificate validation or opening raw control-plane ports like `:6443`.
+
+== Architectural Trade-Offs Solved by `tcharl.reverse_proxy`
+
+* **Public trust outside, FreeIPA trust inside:** External browsers and `kubectl` clients validate standard Let's Encrypt certificates without installing private root CAs on unmanaged devices, while the proxy strictly verifies internal FreeIPA-signed backend certificates (`verify_upstream_tls: true`).
+* **Kubernetes API over `:443` instead of raw DNAT `:6443`:** Raw TCP forwarding sacrifices HTTP-level header hygiene and exposes `kube-apiserver` directly. By acting as a Kubernetes **authenticating front-proxy**, `tcharl.reverse_proxy` validates client certificates pinned to `expected_client_issuer_cn: kubeclusteradm` (or forwards Bearer tokens while stripping spoofed `X-Remote-*` headers) and authenticates upstream with a dedicated `kubernetes-front-proxy-ca` client certificate.
+* **No realm admin secret on the DMZ host:** Initial service principal creation is delegated to `ipaservers`; the edge proxy stores only scoped `0600` service keytabs (`/etc/reverse-proxy/pki/<vhost>.keytab`) used by `reverse-proxy-cert-renew.timer`.
