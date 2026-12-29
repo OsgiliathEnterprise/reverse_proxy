@@ -1,6 +1,6 @@
 ---
 
-- name: ensure openssl is installed
+- name: Prereq | ensure openssl is installed
   ansible.builtin.package:
     name: openssl
     state: present
