@@ -6,6 +6,9 @@
   when:
     - standalone_role
 
+- name: Packages
+  ansible.builtin.import_tasks: prereq.yml
+
 - name: Configure virtualhost
   ansible.builtin.include_tasks: nginx-proxy.yml
   when:

@@ -1,0 +1,6 @@
+---
+
+- name: ensure openssl is installed
+  ansible.builtin.package:
+    name: openssl
+    state: present
