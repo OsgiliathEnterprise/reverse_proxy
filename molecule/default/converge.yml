@@ -3,6 +3,7 @@
   hosts: all
   vars:
     company_domain: "{{ lookup('env', 'MOLECULE_DOMAIN') | default('proxy.test', true) }}"
+    long_auth_name: "auth-with-a-very-long-virtual-host-name.{{ company_domain }}"
     preferred_nic: "{{ molecule_preferred_nic | default('lo') }}"
     standalone_role: False
     firewalld_zones:
@@ -102,6 +103,30 @@
         mode: '0600'
       become: true
 
+    - name: Stage global client CA fixture
+      ansible.builtin.copy:
+        src: /tmp/reverse-proxy-auth/pki/root.crt
+        dest: /usr/share/dockerdata/nginx/pki/ca.crt
+        remote_src: true
+        mode: '0644'
+      become: true
+
+    - name: Stage long authentication frontend certificate
+      ansible.builtin.copy:
+        src: /tmp/reverse-proxy-auth/pki/frontend.crt
+        dest: /usr/share/dockerdata/nginx/pki/{{ long_auth_name }}.crt
+        remote_src: true
+        mode: '0644'
+      become: true
+
+    - name: Stage long authentication frontend private key
+      ansible.builtin.copy:
+        src: /tmp/reverse-proxy-auth/pki/frontend.key
+        dest: /usr/share/dockerdata/nginx/pki/{{ long_auth_name }}.key
+        remote_src: true
+        mode: '0600'
+      become: true
+
     - name: Start mock HTTPS backend
       community.docker.docker_container:
         name: auth-backend
@@ -175,6 +200,9 @@
             verify_upstream_tls: true
             proxy_ssl_trusted_certificate: /etc/pki/tls/certs/ca-bundle.crt
             upstream_hostname: idm.internal.osgiliath.net
+            additional_nginx_headers:
+              - "proxy_buffering off"
+              - 'proxy_set_header Connection "upgrade"'
             ports_binding:
               - "80:80"
           - name: streaming.{{ company_domain }}
@@ -198,6 +226,18 @@
             gen_certs: false
             proxy_streaming: false
           - name: auth.{{ company_domain }}
+            upstream: "{{ auth_backend_address }}"
+            proto: https
+            container: false
+            gen_certs: False
+            verify_client_tls: true
+            ssl_client_certificate: /tmp/reverse-proxy-auth/pki/root.crt
+            ssl_verify_depth: 2
+            authenticating_proxy_headers: true
+            expected_client_issuer_cn: kubeclusteradm
+            proxy_ssl_certificate: /tmp/reverse-proxy-auth/pki/valid-client.crt
+            proxy_ssl_certificate_key: /tmp/reverse-proxy-auth/pki/valid-client.key
+          - name: "{{ long_auth_name }}"
             upstream: "{{ auth_backend_address }}"
             proto: https
             container: false

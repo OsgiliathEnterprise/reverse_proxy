@@ -33,6 +33,16 @@
     - "{{ docker_shared_data_nginx_proxy_log_path }}"
     - "{{ docker_shared_data_letsencrypt_path }}"
 
+- name: Nginx-proxy | install early NGINX hash configuration
+  ansible.builtin.copy:
+    src: hash.conf
+    dest: "{{ docker_shared_data_nginx_proxy_confd_path }}/00-hash.conf"
+    owner: root
+    group: root
+    mode: '0644'
+  become: true
+  notify: Reload nginx-proxy
+
 - name: Nginx-proxy | stage upstream docker-gen template
   ansible.builtin.copy:
     src: nginx.tmpl

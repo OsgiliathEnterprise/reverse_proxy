@@ -99,6 +99,14 @@ Bearer token is forwarded while spoofed remote headers are removed. Anonymous
 requests get `401`; failed or wrong-issuer certificates get `403`.
 Authenticating vhosts require `verify_client_tls: true` and use
 `ssl_verify_client optional` so the edge can return those HTTP statuses.
+When a global `/etc/nginx/certs/ca.crt` also exists, the role-managed
+`<vhost>-client-ca.crt` bundle takes precedence and the upstream template does
+not emit a second client-CA directive for that vhost. Other vhosts retain the
+global fallback.
+
+The role installs `00-hash.conf` with `variables_hash_bucket_size 256` before
+the authentication map fragments. This ordering is required for long generated
+variable names; keep the fragment ahead of `10-auth-proxy-*.conf`.
 
 Static upstream client certificates
 -----------------------------------

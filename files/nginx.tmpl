@@ -526,7 +526,6 @@ map "" $upstream_keepalive {
 
 # Apply fixes for very long server and authentication variable names
 server_names_hash_bucket_size 128;
-variables_hash_bucket_size 128;
 
 # Default dhparam
 {{- if (exists "/etc/nginx/dhparam/dhparam.pem") }}
@@ -1112,8 +1111,11 @@ server {
     {{- end }}
 
     {{/* SSL Client Certificate Validation */}}
+    {{/* Role-managed client CA is rendered in vhost.d; suppress fallback. */}}
+    {{- if (exists (printf "/etc/nginx/certs/%s-client-ca.crt" $vhostFileName)) }}
+    {{/* The vhost fragment owns client verification; emit no upstream directive. */}}
+    {{- else if (exists (printf "/etc/nginx/certs/%s.ca.crt" $vhostFileName)) }}
     {{/* If vhost(hash).ca.crt exists, include CA */}}
-    {{- if (exists (printf "/etc/nginx/certs/%s.ca.crt" $vhostFileName)) }}
     ssl_client_certificate {{ printf "/etc/nginx/certs/%s.ca.crt" $vhostFileName }};
     ssl_verify_client {{ $vhost.ssl_verify_client }};
         {{/* If vhost(hash).crl.pem exists, include CRL */}}

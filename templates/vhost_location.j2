@@ -21,11 +21,20 @@ proxy_read_timeout {{ virtual_host.proxy_read_timeout | default(900) }};
 proxy_set_header        X-Real-IP $remote_addr;
 proxy_set_header        X-Forwarded-For $proxy_add_x_forwarded_for;
 proxy_set_header        X-Forwarded-Proto $scheme;
+{% set _extra_directives = virtual_host.additional_nginx_headers | default([]) | map('trim') | list %}
 {% if virtual_host.proxy_streaming | default(true) | bool %}
+{% if (_extra_directives | select('match', '(?i)^proxy_set_header[ \t]+Upgrade([ \t]|$)') | list | length) == 0 %}
 proxy_set_header        Upgrade $http_upgrade;
+{% endif %}
+{% if (_extra_directives | select('match', '(?i)^proxy_set_header[ \t]+Connection([ \t]|$)') | list | length) == 0 %}
 proxy_set_header        Connection $proxy_connection;
+{% endif %}
+{% if (_extra_directives | select('match', '(?i)^proxy_buffering([ \t]|$)') | list | length) == 0 %}
 proxy_buffering         off;
+{% endif %}
+{% if (_extra_directives | select('match', '(?i)^proxy_request_buffering([ \t]|$)') | list | length) == 0 %}
 proxy_request_buffering off;
+{% endif %}
 {% endif %}
 proxy_connect_timeout   150;
 proxy_send_timeout {{ virtual_host.proxy_send_timeout | default(100) }};

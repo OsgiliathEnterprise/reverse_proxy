@@ -4,6 +4,7 @@ import json
 import os
 
 DOMAIN = os.environ.get("MOLECULE_DOMAIN", "proxy.test")
+LONG_AUTH_NAME = f"auth-with-a-very-long-virtual-host-name.{DOMAIN}"
 
 
 def test_docker_is_installed(host):
@@ -77,6 +78,11 @@ def test_nginx_proxy_vhost_files_contains_target(host):
     assert "proxy_set_header Host idm.internal.osgiliath.net;" in content
     assert "proxy_ssl_name idm.internal.osgiliath.net;" in content
     assert "proxy_ssl_verify_depth 2;" in content
+    assert content.count("proxy_buffering") == 1
+    assert content.count("Connection ") == 1
+    assert 'proxy_set_header Connection "upgrade";' in content
+    assert "Upgrade $http_upgrade;" in content
+    assert "proxy_request_buffering off;" in content
     assert "__omit_place_holder__" not in content
 
 
@@ -259,6 +265,58 @@ def test_client_tls_ca_is_staged_and_rendered(host):
     assert "ssl_verify_depth 2;" in streaming
     assert "ssl_client_certificate" not in groupip
     assert ca_mode == "644"
+
+
+def _https_server_block(config, hostname):
+    for block in config.split("server {"):
+        if f"server_name {hostname};" in block and "listen 443 ssl" in block:
+            return block
+    raise AssertionError(f"HTTPS server block not found for {hostname}")
+
+
+def test_global_ca_and_multiple_auth_vhosts_render_valid_config(host):
+    with host.sudo():
+        config = host.file(
+            "/usr/share/dockerdata/nginx/conf.d/default.conf"
+        ).content.decode()
+        hash_config = host.file(
+            "/usr/share/dockerdata/nginx/conf.d/00-hash.conf"
+        ).content.decode()
+        long_map = host.file(
+            "/usr/share/dockerdata/nginx/conf.d/"
+            f"10-auth-proxy-{LONG_AUTH_NAME}.conf"
+        ).content.decode()
+        vhost_fragments = {
+            name: host.file(
+                f"/usr/share/dockerdata/nginx/vhost.d/{name}"
+            ).content.decode()
+            for name in (
+                f"auth.{DOMAIN}",
+                LONG_AUTH_NAME,
+                f"streaming.{DOMAIN}",
+            )
+        }
+        nginx_test = host.run("docker exec nginx-proxy nginx -t")
+    proxy = _inspect_container(host, "nginx-proxy")
+
+    for name, fragment in vhost_fragments.items():
+        block = _https_server_block(config, name)
+        effective_config = block + fragment
+        assert "ssl_client_certificate /etc/nginx/certs/ca.crt;" not in block
+        assert effective_config.count("ssl_client_certificate") == 1
+        assert (
+            f"ssl_client_certificate /etc/nginx/certs/{name}-client-ca.crt;"
+            in effective_config
+        )
+        assert "ssl_verify_client optional;" in effective_config
+
+    fallback = _https_server_block(config, "externalvm.osgiliath.net")
+    assert "ssl_client_certificate /etc/nginx/certs/ca.crt;" in fallback
+    assert "auth_edge_status_" in long_map
+    assert "variables_hash_bucket_size 256;" in hash_config
+    assert "variables_hash_bucket_size" not in config
+    assert nginx_test.rc == 0
+    assert proxy["State"]["Running"] is True
 
 
 def _auth_request(host, extra_args=()):
